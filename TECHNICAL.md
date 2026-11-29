@@ -145,7 +145,24 @@ Prima dell'elaborazione, `Get-VideoInfo` estrae tramite `ffprobe` quattro propri
 
 I parametri vengono passati integralmente all'encoder (`-color_primaries`, `-color_trc`, `-colorspace`, `-color_range`). In questo modo:
 - I profili HLG (BT.2020 / ARIB STD-B67) rimangono HDR riconosciuti correttamente dalle Smart TV e dai player.
-- I profili D-Log M e flat conservano la curva logaritmica nativa.
+- I profili D-Log M e flat conservano la curva logaritmica nativa quando non viene applicata alcuna LUT.
+
+#### Pipeline LUT 3D (`.cube`) a 10-bit per D-Log M → Rec.709 (`Get-LutFilterChain`)
+Quando `LutEnabled` è attivo con un file `.cube`/`.3dl` valido (o in modalità **Master colorato**):
+1. **Decodifica software e auto-rotazione**: i livelli zero-copy su GPU (`-hwaccel qsv -hwaccel_output_format qsv` o `cuda`) vengono saltati in favore della decodifica CPU, così `ffmpeg` applica correttamente l'eventuale matrice di rotazione (`Rotation: 90°`) prima di entrare nel grafo filtri e alimenta `lut3d` (dotato di slice threading multi-core).
+2. **Conversione 10-bit RGB di precisione**:
+   ```text
+   scale=in_color_matrix=<bt709|bt2020|bt601>:in_range=<tv|full>:flags=accurate_rnd+full_chroma_int,
+   format=gbrp10le,
+   lut3d=file=<percorso_escapato>:interp=<tetrahedral>,
+   scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,
+   setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,
+   format=<p010le|nv12|yuv420p10le>
+   ```
+   L'uso di `gbrp10le` (10-bit RGB planare) e dell'interpolazione **`tetrahedral`** evita il banding su neve, cieli e gradienti rispetto a `rgb24` 8-bit; `setparams` imposta i metadati colore sui frame in uscita dal filtro in modo che `hevc_qsv` scriva correttamente tutti i tag VUI `bt709` nel bitstream HEVC. Se un filtro dovesse fallire su build particolari, Squeeze ripiega su `format=rgb48le,lut3d=...,setparams=...`.
+3. **Escaping `lavfi` (`Format-LutFilterPath`)**: su Windows e Linux i percorsi passati a `lut3d=file=...` convertono `\` in `/` ed eseguono l'escaping dei caratteri speciali di libavfilter (`:`, `'`, `,`, `;`, `[`, `]`).
+4. **Etichette VUI Rec.709 e codifica Intel QSV**: `Get-ColorArgs(..., LutActive=$true)` forza `-color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv`, mentre su Intel Core Ultra (Arrow Lake / Arc 140T) i fotogrammi `p010le` vengono inviati direttamente a `hevc_qsv -profile:v main10 -preset veryslow -look_ahead 1`.
+5. **Guardia dimensione**: con una LUT attiva (o in modalità `master`), la conversione da Log piatto a Rec.709 contrastato aumenta l'entropia del video; la guardia `outLen >= inLen` viene quindi disabilitata.
 
 #### La correzione Sony xvYCC (`NormalizeXvYCC`)
 Molte fotocamere Sony Alpha registrano video SDR in gamut standard ma impostano la curva di trasferimento su `iec61966-2-4` (xvYCC). Questo valore storico causa spesso problemi: software di montaggio, browser web e player moderni interpretano erroneamente xvYCC come Rec.601, provocando colori slavati o clipping sui neri.
@@ -234,11 +251,16 @@ Squeeze impiega di default `n_subsample=5`, che calcola la metrica su **un fotog
 - *Validità statistica*: su un clip a 50 o 60 fps, un frame ogni cinque corrisponde a 10-12 campionamenti al secondo, ampiamente sufficienti per intercettare cali di qualità nei cambi scena o nei passaggi ad alto movimento.
 - *Beneficio prestazionale*: accelerazione fino a **4x-5x** del tempo di analisi.
 
-#### Accelerazione decodifica a cascata
+#### Accelerazione decodifica a cascata e coerenza VMAF con LUT
 Per non saturare la CPU durante il calcolo VMAF, Squeeze tenta la decodifica hardware dei due flussi contemporanei:
 1. Se l'encoder scelto è NVENC, prova `-hwaccel cuda` su entrambi gli input.
 2. Se l'encoder è QSV o CUDA non risponde, prova `-hwaccel qsv`.
 3. In caso di errore o discrepanza nei formati colore, ricade in decodifica software pura.
+
+Quando è attiva una **LUT 3D**, confrontare l'output colorato contro il sorgente Log produrrebbe un punteggio VMAF falsamente basso. `Measure-Vmaf` applica quindi la **medesima catena LUT** al solo flusso di riferimento `[1:v:0]` prima del confronto, forzando la decodifica software su entrambi i flussi (così anche l'eventuale auto-rotazione resta simmetrica):
+```text
+[1:v:0]<lut_chain>,format=yuv420p10le[ref];[0:v:0][ref]libvmaf=n_threads=<core>:n_subsample=<N>
+```
 
 ### 5.2 ImageMagick 7 e parsing normalizzato SSIM
 
@@ -454,6 +476,7 @@ La configurazione risiede in `squeeze.config.json` nella cartella dello script.
 Per prevenire injection impreviste o incompatibilità di tipo:
 1. Lo script definisce un dizionario/hashtable predefinito con tutti i campi attesi e i relativi valori di fallback.
 2. Durante `Import-Config`, il JSON caricato dal disco viene iterato: **solo le chiavi già registrate nel dizionario interno predefinito vengono assegnate**. Chiavi sconosciute o deprecate vengono ignorate.
+3. Nuove chiavi LUT / Master (`LutEnabled`, `LutPath`, `LutInterp`, `MasterNvencCq`, `MasterQsvQuality`, `MasterX265Crf`) vengono validate sui rispettivi intervalli/valori ammessi (`tetrahedral` default).
 
 ### Retrocompatibilità automatica
 Se `squeeze.config.json` non esiste ma nella directory è presente `dji-compress.config.json` (il nome storico del progetto):

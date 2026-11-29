@@ -135,17 +135,20 @@ Workflow consigliato, la prima volta che usi lo strumento su una nuova fotocamer
 │ Cartella   : [DIR]            C:\Media\Progetto                              │
 │ Encoder    : [GPU NVENC]      NVIDIA NVENC (CQ 24, preset p7)                │
 │ VMAF       : [OK]             Soglia 96 • Retry auto SI (1 frame ogni 5)     │
+│ LUT        : [OFF]            Nessuna LUT attiva (usa [13] per DJI D-Log M)  │
 │ Foto       : [OK]             ImageMagick (Q90, SSIM 0.990, exiftool)        │
 │ Audio      : [OPUS]           Opus 160 kb/s • mirror • Cover SI              │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │   CARTELLA E ANALISI                                                         │
 │    [1] Scegli cartella sorgente (trascina o premi Invio per sfogliare)       │
 │    [2] Analizza cartella (elenco video, foto e libreria audio)               │
-│   VIDEO (HEVC + VMAF)                                                        │
+│   VIDEO (HEVC + VMAF + LUT)                                                  │
 │    [3] Comprimi VIDEO (solo compressione)                                    │
 │    [4] Comprimi VIDEO + verifica VMAF + retry auto              *consigliato │
 │    [5] Solo verifica VIDEO (output già presenti)                             │
 │    [11] Test qualità su un VIDEO (confronto di più valori CQ/CRF)            │
+│    [12] Master colorato (applica LUT alta qualità, cartella colored)         │
+│    [13] Gestisci LUT 3D .cube (attiva/disattiva o scegli file)               │
 │   FOTO (JPEG + SSIM)                                                         │
 │    [7] Comprimi FOTO JPEG (+ verifica SSIM e metadati + retry)               │
 │    [8] Solo verifica FOTO (output già presenti)                              │
@@ -164,7 +167,9 @@ Workflow consigliato, la prima volta che usi lo strumento su una nuova fotocamer
 | **3** | Comprime i video senza verificare. | Più veloce, ma senza garanzia di qualità. |
 | **4** | Comprime, misura il VMAF e ricodifica da solo i file sotto soglia. | La modalità normale. Mostra la barra di avanzamento dinamica. Un output già presente viene verificato, non rifatto. |
 | **5** | Misura il VMAF di output già esistenti. | Utile per controllare file fatti in altro modo. |
-| **11** | Test qualità su uno spezzone/clip video con più valori CQ/CRF. | Confronta dimensioni, percentuale di risparmio, bitrate e VMAF senza scrivere in `out`. |
+| **11** | Test qualità su uno spezzone/clip video con più valori CQ/CRF. | Confronta dimensioni, percentuale di risparmio, bitrate e VMAF senza scrivere in `out`. Se è attiva una LUT 3D, la applica sia all'output sia al riferimento VMAF. |
+| **12** | **Master colorato** (applica LUT 3D ad alta qualità). | Esporta i clip colorati in `<sorgente>\colored` (`MasterQsvQuality` / `MasterNvencCq` / `MasterX265Crf`, default `16`/`16`/`14`), senza scartare i file più grandi dell'originale. |
+| **13** | Gestione **LUT 3D** (`.cube` / `.3dl`). | Scansiona la cartella `luts\` accanto allo script e la cartella sorgente, permette di scegliere un `.cube` (es. DJI D-Log M → Rec.709) e di attivare/disattivare la LUT globalmente. |
 | **6** | Menu impostazioni. | Vedi [sezione 5](#5-impostazioni-e-file-di-configurazione). |
 | **7** | Comprime le foto JPEG, poi SSIM + metadati + retry. | Salta le foto già compresse almeno quanto il target. |
 | **8** | Verifica SSIM e metadati di output foto già esistenti. | |
@@ -191,6 +196,9 @@ Prima di ogni lotto lo script mostra un riepilogo (numero file, encoder, qualit�
 | `7` | Soglia VMAF | 96 | 80-99 | Sotto, il video viene rifatto |
 | `8` | Precisione VMAF | 5 | 1-30 | Analizza 1 frame ogni N (1 = tutti, lentissimo) |
 | `9` | Retry automatico | SI (max 2) | 1-5 tentativi | Rifà i file sotto soglia a qualità più alta |
+| `T` | LUT 3D (`.cube`) | OFF | ON / OFF | Apre il gestore LUT (`[13]`) per attivare, disattivare o cambiare file `.cube`/`.3dl` |
+| `U` | Interpolazione LUT | `tetrahedral` | tetrahedral / trilinear / pyramid / prism / nearest | `tetrahedral` è lo standard consigliato per LUT 10-bit senza artefatti sulle sfumature |
+| `V` | Qualità Master LUT | QSV 16 / NVENC 16 / x265 14 | 10-24 | Qualità usata dalla voce `[12] Master colorato` per tenere un master fedele in `colored` |
 | `G` | Qualità foto (JPEG) | 90 | 50-98 | Qualità di partenza per `magick -quality` |
 | `H` | Soglia SSIM foto | 0.990 | 0.95-0.9999 | Sotto, la foto viene rifatta a Q più alta |
 | `I` | JPEG progressivo | SI | SI/NO | File un po' più piccoli; compatibile con i browser e i social |
@@ -253,6 +261,12 @@ Viene creato accanto allo script e riscritto a ogni modifica. Puoi editarlo a ma
   "PhotoVerify": true,
   "PhotoExtensions": [".jpg", ".jpeg"],
   "Extensions": [".mp4", ".mov"],
+  "LutEnabled": false,
+  "LutPath": "",
+  "LutInterp": "tetrahedral",
+  "MasterNvencCq": 16,
+  "MasterQsvQuality": 16,
+  "MasterX265Crf": 14,
   "AudioFormat": "opus",
   "AudioLayout": "mirror",
   "AudioOutDir": "",
@@ -350,6 +364,17 @@ VMAF e SSIM sono **medie** e non vedono bene alcuni difetti localizzati: *bandin
 
 Se ti servono i dati giroscopio (per Gyroflow) o i metadati Sony per un clip, **tieni l'originale** di quel clip.
 
+#### Recupero colore D-Log / D-Log M con LUT 3D (`.cube`)
+
+Le action cam e i droni DJI (es. **Osmo Action 4**, Osmo Pocket 3, Air 3, Mavic 3) in modalità **D-Log M 10-bit** registrano un profilo logaritmico piatto per preservare le alte luci (neve, cielo, controluce) e ottenere immagini molto comprimibili, ma i colori risultano sbiaditi se visti direttamente.
+
+1. **Dove scaricare la LUT:** scarica la LUT ufficiale `.cube` per il tuo modello da [https://www.dji.com/it/lut](https://www.dji.com/it/lut) (per Osmo Action 4: *D-Log M to Rec.709*) e copiala nella cartella **`luts/`** accanto a `squeeze.ps1`/`squeeze.py` (oppure selezionala da `[13]`).
+2. **Come attivarla:** usa **`[13] Gestisci LUT 3D .cube`** nel menu principale (o `[T]` nelle Impostazioni). Quando è attiva, il badge **`LUT : [ATTIVA]`** appare in giallo nel menu così non rischi di applicarla per errore a clip già Rec.709/Normal.
+3. **Due flussi possibili:**
+   - **Colora + Comprimi in un solo passaggio (`[3]` / `[4]`):** applica la LUT durante la compressione verso `out/` — una sola ricodifica invece di due, zero perdita intermedia, e con `[4]` il **VMAF confronta il video compresso contro l'originale già passato nella stessa LUT**, misurando solo l'eventuale degrado di compressione.
+   - **Master colorato alta qualità (`[12]`):** applica la LUT a qualità quasi trasparente (`MasterQsvQuality 16` / `MasterNvencCq 16` / `MasterX265Crf 14`, modificabili con `[V]`) e salva in `colored/`, senza mai scartare un output più grande dell'originale D-Log.
+4. **Pipeline 10-bit e Intel Quick Sync (Core Ultra 7 255H):** Squeeze converte il flusso decodificato a `gbrp10le` con matrice/range espliciti (`scale=in_color_matrix=bt709:in_range=tv:flags=accurate_rnd+full_chroma_int`), applica `lut3d` con interpolazione **`tetrahedral`** (ottimale per evitare banding su neve e cieli), riconverte in 10-bit `p010le` per **`hevc_qsv`** (`-preset veryslow -look_ahead 1`) e imposta i tag VUI `bt709`/`tv` sul file finale.
+
 ### 7.2 Foto
 
 | Elemento | Esito |
@@ -406,9 +431,11 @@ La voce `[10]` integra nativamente le funzionalità di **musNav** insieme al ris
 ### 8.1 Dove finiscono i file
 
 - Cartella di output video/foto: `<sorgente>\out` (cambiabile con `N`).
+- Cartella di output **Master colorato (`[12]`)**: `<sorgente>\colored` (oppure `<OutDir>\colored` se `OutDir` è impostata).
+- Cartella **LUT**: `<cartella script>\luts` (dove collocare i file `.cube`/`.3dl` scaricati da DJI).
 - Cartella di output **audio**: `<sorgente>\opus` (oppure `m4a`, `aac`, `mp3` in base al formato scelto, personalizzabile dalle opzioni rapide `m` o con `AudioOutDir` in `squeeze.config.json`).
 - Con **sottocartelle** attive (`A`), la struttura viene replicata in `out` (e nella cartella audio in modalità `mirror`, oppure riorganizzata per `Artista/Album` in modalità `artist_album`).
-- I file nelle cartelle di output (`out`, `opus`, `m4a`, `aac`, `mp3`) **non** vengono rielaborati.
+- I file nelle cartelle di output (`out`, `colored`, `opus`, `m4a`, `aac`, `mp3`) **non** vengono rielaborati.
 
 ### 8.2 Log CSV
 
@@ -427,6 +454,7 @@ Colonne video: `File, InMB, OutMB, Saved, Quality, VMAF, Audio, Status`. Colonne
 | `OK` | Conversione/verifica completata con successo | Nulla |
 | `OK (orig. eliminato)` | Conversione riuscita e file sorgente rimosso (`DeleteOriginals` attivo) | Nulla |
 | `COMPRESSO (non verificato)` | Fatto senza verifica | Verifica con `[5]`/`[8]` se serve |
+| `MASTER COLORATO (non verificato)` | Master colorato `[12]` completato senza `libvmaf` | Controlla visivamente il file in `colored` |
 | `SOTTO SOGLIA` | Anche dopo i retry, qualità sotto la soglia | Tieni l'originale o alza la qualità |
 | `CONTROLLA METADATI` | Foto: mancano tag rispetto all'originale | Tieni l'originale |
 | `SALTATO: output piu grande` | Video/Foto: l'output pesava più dell'originale: scartato | Il file era già molto compresso |

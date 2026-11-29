@@ -70,6 +70,12 @@ $script:Cfg = [ordered]@{
     PhotoVerify         = $true         # verifica SSIM + confronto metadati dopo la compressione
     PhotoExtensions     = @('.jpg', '.jpeg')
     Extensions          = @('.mp4', '.mov')
+    LutEnabled          = $false        # applica una LUT 3D (.cube) ai video (es. DJI D-Log M -> Rec.709)
+    LutPath             = ''            # percorso del file .cube/.3dl attivo
+    LutInterp           = 'tetrahedral' # tetrahedral (consigliata) | trilinear | pyramid | prism | nearest
+    MasterNvencCq       = 16            # qualita' NVENC per Master colorato (alta qualita')
+    MasterQsvQuality    = 16            # qualita' QSV per Master colorato (alta qualita')
+    MasterX265Crf       = 14            # CRF x265 per Master colorato (alta qualita')
     AudioFormat         = 'opus'        # opus (focus principale) | m4a | aac | mp3
     OpusBitrate         = 160           # kb/s per la conversione audio (default 160 per Opus, 192 per M4A/AAC/MP3)
     AudioLayout         = 'mirror'      # mirror (struttura originale) | artist_album (Artista/Album/NN - Titolo)
@@ -101,6 +107,10 @@ function Import-Config {
     if ([string]::IsNullOrWhiteSpace("$($script:Cfg.AudioFallbackArtist)")) { $script:Cfg.AudioFallbackArtist = 'Unknown' }
     if ([string]::IsNullOrWhiteSpace("$($script:Cfg.AudioFallbackAlbum)")) { $script:Cfg.AudioFallbackAlbum = 'Unknown' }
     $script:Cfg.DeleteOriginals = [bool]$script:Cfg.DeleteOriginals
+    $script:Cfg.LutEnabled = [bool]$script:Cfg.LutEnabled
+    if ($script:Cfg.LutInterp -notin @('tetrahedral', 'trilinear', 'pyramid', 'prism', 'nearest')) {
+        $script:Cfg.LutInterp = 'tetrahedral'
+    }
 
     # Migrazione automatica delle estensioni/cover audio dal vecchio default WAV/FLAC a tutti i formati musNav
     $curExts = @($script:Cfg.OpusExtensions | ForEach-Object { "$_".ToLower() })
@@ -313,6 +323,49 @@ function Get-OutDir {
     return (Join-Path $script:Cfg.SourceDir 'out')
 }
 
+function Get-MasterOutDir {
+    if ($script:Cfg.OutDir) { return (Join-Path ($script:Cfg.OutDir.TrimEnd('\')) 'colored') }
+    return (Join-Path $script:Cfg.SourceDir 'colored')
+}
+
+function Get-ActiveLutPath {
+    if (-not [bool]$script:Cfg.LutEnabled) { return $null }
+    $p = "$($script:Cfg.LutPath)".Trim()
+    if ([string]::IsNullOrWhiteSpace($p)) { return $null }
+    if (Test-Path -LiteralPath $p -PathType Leaf) { return $p }
+    return $null
+}
+
+function Format-LutFilterPath([string]$Path) {
+    $s = $Path.Replace('\', '/')
+    # Due livelli di escaping libavfilter: Level 1 (grafo: \, \; \[ \] \\) + Level 2 (opzione lut3d: \: \')
+    $s = $s.Replace(':', '\\:').Replace("'", "\\\'").Replace(',', '\,').Replace(';', '\;').Replace('[', '\[').Replace(']', '\]')
+    return $s
+}
+
+function Get-LutFilterChain([string]$LutPath, $Info, [string]$OutPixFmt = '', [bool]$Fallback = $false) {
+    $esc = Format-LutFilterPath $LutPath
+    $interp = if ($script:Cfg.LutInterp -in @('tetrahedral', 'trilinear', 'pyramid', 'prism', 'nearest')) {
+        $script:Cfg.LutInterp
+    } else {
+        'tetrahedral'
+    }
+    if ($Fallback) {
+        $chain = "format=rgb48le,lut3d=file=${esc}:interp=${interp},setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+        if ($OutPixFmt) { $chain += ",format=$OutPixFmt" }
+        return $chain
+    }
+    $sp = if ($Info -and $Info.Space) { "$($Info.Space)".ToLowerInvariant() } else { 'bt709' }
+    $inMat = if ($sp -in @('bt2020nc', 'bt2020c')) { 'bt2020' }
+             elseif ($sp -in @('smpte170m', 'bt470bg')) { 'bt601' }
+             else { 'bt709' }
+    $rng = if ($Info -and $Info.Range) { "$($Info.Range)".ToLowerInvariant() } else { 'tv' }
+    $inRng = if ($rng -eq 'pc') { 'full' } else { 'tv' }
+    $chain = "scale=in_color_matrix=${inMat}:in_range=${inRng}:flags=accurate_rnd+full_chroma_int,format=gbrp10le,lut3d=file=${esc}:interp=${interp},scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+    if ($OutPixFmt) { $chain += ",format=$OutPixFmt" }
+    return $chain
+}
+
 # Cartella di destinazione dell'audio: <sorgente>\opus (default) oppure <sorgente>\<formato> / personalizzata
 function Get-OpusDir {
     if (-not [string]::IsNullOrWhiteSpace("$($script:Cfg.AudioOutDir)")) {
@@ -394,6 +447,7 @@ function Test-UnderDir([string]$Path, [string]$Dir) {
 # ----------------------------------------------------------------------------
 $script:HasX265 = $false
 $script:HasVmaf = $false
+$script:HasLut3d = $false
 $script:NvencWorks = $false
 $script:QsvWorks = $false
 $script:HasOpus = $false
@@ -435,9 +489,10 @@ function Test-Tools {
     if ($script:HasFfmpeg) {
         $enc = (& ffmpeg -hide_banner -encoders 2>&1 | Out-String)
         $flt = (& ffmpeg -hide_banner -filters 2>&1 | Out-String)
-        $script:HasX265 = $enc -match 'libx265'
-        $script:HasVmaf = $flt -match 'libvmaf'
-        $script:HasOpus = $enc -match 'libopus'
+        $script:HasX265  = $enc -match 'libx265'
+        $script:HasVmaf  = $flt -match 'libvmaf'
+        $script:HasLut3d = $flt -match '\blut3d\b'
+        $script:HasOpus  = $enc -match 'libopus'
         $script:HasMp3  = $enc -match 'libmp3lame'
         $script:HasAac  = $enc -match '\baac\b'
         if ($enc -match 'hevc_nvenc') {
@@ -510,8 +565,12 @@ function Get-VideoInfo([string]$Path) {
     }
 }
 
-# Replica nell'output i tag colore dell'ORIGINALE (cosi' D-Log/HLG/Normal restano corretti)
-function Get-ColorArgs($Info) {
+# Replica nell'output i tag colore dell'ORIGINALE (cosi' D-Log/HLG/Normal restano corretti),
+# oppure forza Rec.709 (bt709/tv) quando una LUT 3D converte il girato Log in Rec.709
+function Get-ColorArgs($Info, [bool]$LutActive = $false) {
+    if ($LutActive) {
+        return @('-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709', '-color_range', 'tv')
+    }
     $a = New-Object System.Collections.Generic.List[string]
     if ($Info.Prim  -and $Info.Prim  -ne 'unknown') { $a.Add('-color_primaries'); $a.Add($Info.Prim) }
     if ($Info.Trc -and $Info.Trc -ne 'unknown') {
@@ -562,6 +621,8 @@ function Get-MediaFiles([string]$Kind = 'video') {
     }
     $excl = @(
         (Get-OutDir),
+        (Get-MasterOutDir),
+        (Join-Path $script:Cfg.SourceDir 'colored'),
         (Get-OpusDir),
         (Join-Path $script:Cfg.SourceDir 'opus'),
         (Join-Path $script:Cfg.SourceDir 'm4a'),
@@ -591,12 +652,13 @@ function Get-MediaFiles([string]$Kind = 'video') {
 #  ENCODE
 # ----------------------------------------------------------------------------
 function Invoke-Encode {
-    param([string]$Src, [string]$Dst, $Info, [string]$Enc, [int]$Q, [double]$Duration = 0)
+    param([string]$Src, [string]$Dst, $Info, [string]$Enc, [int]$Q, [double]$Duration = 0, [string]$LutPath = '')
 
     $part = "$Dst.part"
     $fmt  = if ([IO.Path]::GetExtension($Dst).ToLower() -eq '.mov') { 'mov' } else { 'mp4' }
     $is10 = ("$($Info.PixFmt)" -match '10')
     $chromaNon420 = ("$($Info.PixFmt)" -match '422|444')   # es. Sony XAVC HS 4:2:2: si converte a 4:2:0
+    $hasLut = -not [string]::IsNullOrWhiteSpace($LutPath)
 
     $base = @('-hide_banner', '-loglevel', 'error', '-stats', '-y')
     # 0:V:0 = solo video "vero" (esclude la copertina JPEG); -dn = niente tracce dati DJI (il muxer MP4 le rifiuta)
@@ -604,7 +666,7 @@ function Invoke-Encode {
     $audio = @('-c:a', 'copy')
     if (Test-AudioToAac $Info) { $audio = @('-c:a', 'aac', '-b:a', "$($script:Cfg.AacBitrate)k") }
     $mux  = @('-movflags', 'use_metadata_tags+faststart', '-tag:v', 'hvc1') +
-            @(Get-ColorArgs $Info) + $audio + @('-f', $fmt)
+            @(Get-ColorArgs $Info $hasLut) + $audio + @('-f', $fmt)
     $durArg = if ($Duration -gt 0) { @('-t', "$Duration") } else { @() }
 
     $attempts = @()
@@ -617,22 +679,46 @@ function Invoke-Encode {
                     '-multipass', 'fullres', '-rc-lookahead', '32', '-spatial-aq', '1', '-temporal-aq', '1')
         $vencSafe = @('-c:v', 'hevc_nvenc', '-profile:v', $prof, '-preset', $preset,
                       '-rc', 'vbr', '-cq', "$Q", '-b:v', '0')
-        if (-not $chromaNon420) {
-            $attempts += , @{ Pre = @('-hwaccel', 'cuda', '-hwaccel_output_format', 'cuda'); Vf = @(); Venc = $vencHq }
+        if ($hasLut) {
+            $vf1 = Get-LutFilterChain -LutPath $LutPath -Info $Info -OutPixFmt $swFmt
+            $vf2 = Get-LutFilterChain -LutPath $LutPath -Info $Info -OutPixFmt $swFmt -Fallback $true
+            $attempts += , @{ Pre = @(); Vf = @('-vf', $vf1); Venc = $vencHq }
+            $attempts += , @{ Pre = @(); Vf = @('-vf', $vf2); Venc = $vencSafe }
+        } else {
+            if (-not $chromaNon420) {
+                $attempts += , @{ Pre = @('-hwaccel', 'cuda', '-hwaccel_output_format', 'cuda'); Vf = @(); Venc = $vencHq }
+            }
+            $attempts += , @{ Pre = @(); Vf = @('-vf', "format=$swFmt"); Venc = $vencHq }
+            $attempts += , @{ Pre = @(); Vf = @('-vf', "format=$swFmt"); Venc = $vencSafe }
         }
-        $attempts += , @{ Pre = @(); Vf = @('-vf', "format=$swFmt"); Venc = $vencHq }
-        $attempts += , @{ Pre = @(); Vf = @('-vf', "format=$swFmt"); Venc = $vencSafe }
     } elseif ($Enc -eq 'qsv') {
         $prof  = if ($is10) { 'main10' } else { 'main' }
         $swFmt = if ($is10) { 'p010le' } else { 'nv12' }
         $venc  = @('-c:v', 'hevc_qsv', '-profile:v', $prof, '-preset', 'veryslow',
                    '-global_quality', "$Q", '-look_ahead', '1')
-        if (-not $chromaNon420) { $attempts += , @{ Pre = @('-hwaccel', 'qsv', '-hwaccel_output_format', 'qsv'); Vf = @(); Venc = $venc } }
-        $attempts += , @{ Pre = @(); Vf = @('-vf', "format=$swFmt"); Venc = $venc }
+        $vencSafe = @('-c:v', 'hevc_qsv', '-profile:v', $prof, '-preset', 'veryslow',
+                      '-global_quality', "$Q")
+        if ($hasLut) {
+            $vf1 = Get-LutFilterChain -LutPath $LutPath -Info $Info -OutPixFmt $swFmt
+            $vf2 = Get-LutFilterChain -LutPath $LutPath -Info $Info -OutPixFmt $swFmt -Fallback $true
+            $attempts += , @{ Pre = @(); Vf = @('-vf', $vf1); Venc = $venc }
+            $attempts += , @{ Pre = @(); Vf = @('-vf', $vf2); Venc = $venc }
+            $attempts += , @{ Pre = @(); Vf = @('-vf', $vf2); Venc = $vencSafe }
+        } else {
+            if (-not $chromaNon420) { $attempts += , @{ Pre = @('-hwaccel', 'qsv', '-hwaccel_output_format', 'qsv'); Vf = @(); Venc = $venc } }
+            $attempts += , @{ Pre = @(); Vf = @('-vf', "format=$swFmt"); Venc = $venc }
+        }
     } else {
         $pix  = if ($chromaNon420) { if ($is10) { 'yuv420p10le' } else { 'yuv420p' } } elseif ($Info.PixFmt) { $Info.PixFmt } else { 'yuv420p10le' }
         $venc = @('-c:v', 'libx265', '-preset', $script:Cfg.X265Preset, '-crf', "$Q", '-pix_fmt', $pix, '-x265-params', 'log-level=error')
-        $attempts += , @{ Pre = @(); Vf = @(); Venc = $venc }
+        if ($hasLut) {
+            $vf1 = Get-LutFilterChain -LutPath $LutPath -Info $Info -OutPixFmt $pix
+            $vf2 = Get-LutFilterChain -LutPath $LutPath -Info $Info -OutPixFmt $pix -Fallback $true
+            $attempts += , @{ Pre = @(); Vf = @('-vf', $vf1); Venc = $venc }
+            $attempts += , @{ Pre = @(); Vf = @('-vf', $vf2); Venc = $venc }
+        } else {
+            $attempts += , @{ Pre = @(); Vf = @(); Venc = $venc }
+        }
     }
 
     try {
@@ -654,15 +740,35 @@ function Invoke-Encode {
 # ----------------------------------------------------------------------------
 #  VMAF  (primo input = compresso, secondo = originale)
 # ----------------------------------------------------------------------------
-function Measure-Vmaf([string]$Dist, [string]$Ref, [int]$Sub, [double]$Duration = 0) {
+function Measure-Vmaf([string]$Dist, [string]$Ref, [int]$Sub, [double]$Duration = 0, [string]$LutPath = '', $Info = $null) {
     $threads = [Environment]::ProcessorCount
+    $hasLut = -not [string]::IsNullOrWhiteSpace($LutPath)
+    $durArg = if ($Duration -gt 0) { @('-t', "$Duration") } else { @() }
+
+    if ($hasLut) {
+        $vmafPix = if ($Info -and "$($Info.PixFmt)" -match '10') { 'yuv420p10le' } else { 'yuv420p' }
+        $chains = @(
+            (Get-LutFilterChain -LutPath $LutPath -Info $Info -OutPixFmt $vmafPix),
+            (Get-LutFilterChain -LutPath $LutPath -Info $Info -OutPixFmt $vmafPix -Fallback $true)
+        )
+        foreach ($refLut in $chains) {
+            $filter = "[1:v:0]${refLut}[ref];[0:v:0][ref]libvmaf=n_threads=${threads}:n_subsample=${Sub}"
+            $ffArgs = @('-hide_banner', '-nostats', '-i', $Dist, '-i', $Ref) +
+                      $durArg + @('-lavfi', $filter, '-an', '-sn', '-dn', '-f', 'null', '-')
+            $lines = & ffmpeg @ffArgs 2>&1 | ForEach-Object { "$_" }
+            $m = $lines | Select-String 'VMAF score:\s*([\d\.,]+)'
+            if ($m) {
+                return [double]::Parse($m.Matches[0].Groups[1].Value.Replace(',', '.'), $script:Inv)
+            }
+        }
+        return $null
+    }
+
     $filter  = "[0:v:0][1:v:0]libvmaf=n_threads=${threads}:n_subsample=${Sub}"
     $hwaccels = @()
     if ($script:NvencWorks) { $hwaccels += 'cuda' }
     if ($script:QsvWorks)   { $hwaccels += 'qsv' }
     $hwaccels += 'none'
-
-    $durArg = if ($Duration -gt 0) { @('-t', "$Duration") } else { @() }
 
     foreach ($hw in $hwaccels) {
         $pre = if ($hw -eq 'cuda') { @('-hwaccel', 'cuda') }
@@ -681,7 +787,7 @@ function Measure-Vmaf([string]$Dist, [string]$Ref, [int]$Sub, [double]$Duration 
 
 # ----------------------------------------------------------------------------
 #  LAVORO SU UN SINGOLO FILE
-#  Mode: compress | full (comprimi + verifica + retry) | verify
+#  Mode: compress | full (comprimi + verifica + retry) | verify | master (LUT HQ)
 # ----------------------------------------------------------------------------
 function Invoke-VideoJob {
     param([IO.FileInfo]$File, [string]$Mode, [string]$Enc, [string]$SrcRoot, [string]$OutRoot)
@@ -694,7 +800,21 @@ function Invoke-VideoJob {
     $info = Get-VideoInfo $File.FullName
     if (-not $info) { $row.Status = 'ERRORE: nessun video'; return [pscustomobject]$row }
 
-    if ($Enc -eq 'nvenc') {
+    $lutPath = Get-ActiveLutPath
+    $hasLut = -not [string]::IsNullOrWhiteSpace($lutPath)
+    if ($Mode -eq 'master' -and -not $hasLut) {
+        $row.Status = 'ERRORE: nessuna LUT attiva'; return [pscustomobject]$row
+    }
+
+    if ($Mode -eq 'master') {
+        if ($Enc -eq 'nvenc') {
+            $q = [int]$script:Cfg.MasterNvencCq; $qMin = 10; $qStep = 2
+        } elseif ($Enc -eq 'qsv') {
+            $q = [int]$script:Cfg.MasterQsvQuality; $qMin = 10; $qStep = 2
+        } else {
+            $q = [int]$script:Cfg.MasterX265Crf; $qMin = 10; $qStep = 2
+        }
+    } elseif ($Enc -eq 'nvenc') {
         $q     = [int]$script:Cfg.NvencCq
         $qMin  = 14
         $qStep = 3
@@ -716,11 +836,12 @@ function Invoke-VideoJob {
         $row.Status = 'ESISTENTE'
     } else {
         New-Item -ItemType Directory -Force -Path (Split-Path $dst) | Out-Null
-        Write-Host ("   encode q={0} ({1}) ..." -f $q, $Enc) -ForegroundColor DarkGray
+        $lutNote = if ($hasLut) { " + LUT $([IO.Path]::GetFileName($lutPath))" } else { '' }
+        Write-Host ("   encode q={0} ({1}{2}) ..." -f $q, $Enc, $lutNote) -ForegroundColor DarkGray
         if ("$($info.PixFmt)" -match '422|444') {
             Write-Host ("   nota: sorgente {0} -> convertita a 4:2:0 (compatibile con tutti i player)" -f $info.PixFmt) -ForegroundColor Yellow
         }
-        if (-not (Invoke-Encode -Src $File.FullName -Dst $dst -Info $info -Enc $Enc -Q $q)) {
+        if (-not (Invoke-Encode -Src $File.FullName -Dst $dst -Info $info -Enc $Enc -Q $q -LutPath $lutPath)) {
             $row.Status = 'ERRORE ffmpeg'; return [pscustomobject]$row
         }
         $encodedNow = $true
@@ -729,9 +850,10 @@ function Invoke-VideoJob {
     }
 
     # --- verifica + eventuali retry ---
-    if ($Mode -in @('full', 'verify')) {
+    $doVerify = ($Mode -in @('full', 'verify')) -or ($Mode -eq 'master' -and $script:HasVmaf)
+    if ($doVerify) {
         Write-Host '   verifica VMAF ...' -ForegroundColor DarkGray
-        $v = Measure-Vmaf $dst $File.FullName $script:Cfg.VmafSubsample
+        $v = Measure-Vmaf -Dist $dst -Ref $File.FullName -Sub $script:Cfg.VmafSubsample -LutPath $lutPath -Info $info
         $tries = 0
         while ($encodedNow -and $script:Cfg.AutoRetry -and $null -ne $v -and
                $v -lt $script:Cfg.VmafThreshold -and $tries -lt $script:Cfg.MaxRetries) {
@@ -739,17 +861,17 @@ function Invoke-VideoJob {
             if ($newQ -lt $qMin) { break }
             Write-Host ("   VMAF {0:N2} < {1}: riprovo con q={2}" -f $v, $script:Cfg.VmafThreshold, $newQ) -ForegroundColor Yellow
             $q = $newQ
-            if (-not (Invoke-Encode -Src $File.FullName -Dst $dst -Info $info -Enc $Enc -Q $q)) { break }
+            if (-not (Invoke-Encode -Src $File.FullName -Dst $dst -Info $info -Enc $Enc -Q $q -LutPath $lutPath)) { break }
             $row.Quality = $q
             $tries++
-            $v = Measure-Vmaf $dst $File.FullName $script:Cfg.VmafSubsample
+            $v = Measure-Vmaf -Dist $dst -Ref $File.FullName -Sub $script:Cfg.VmafSubsample -LutPath $lutPath -Info $info
         }
         $row.VMAF = if ($null -ne $v) { [math]::Round($v, 2) } else { $null }
         if ($null -eq $v)                                  { $row.Status = 'VMAF non letto' }
         elseif ($v -lt $script:Cfg.VmafThreshold)          { $row.Status = 'SOTTO SOGLIA' }
         else                                               { $row.Status = 'OK' }
     } elseif ($encodedNow) {
-        $row.Status = 'COMPRESSO (non verificato)'
+        $row.Status = if ($Mode -eq 'master') { 'MASTER COLORATO (non verificato)' } else { 'COMPRESSO (non verificato)' }
     }
 
     # --- dimensioni e controllo "output piu' grande dell'input" ---
@@ -757,7 +879,8 @@ function Invoke-VideoJob {
         $outLen = (Get-Item -LiteralPath $dst).Length
         $row.OutMB = [math]::Round($outLen / 1MB, 1)
         $row.Saved = [math]::Round((1 - $outLen / $File.Length) * 100, 0)
-        if ($encodedNow -and $outLen -ge $File.Length) {
+        $allowLarger = ($Mode -eq 'master') -or $hasLut
+        if ($encodedNow -and -not $allowLarger -and $outLen -ge $File.Length) {
             Remove-Item -LiteralPath $dst -Force
             $row.Status = 'SALTATO: output piu grande'; $row.OutMB = $null; $row.Saved = $null
         } elseif ($encodedNow -and $script:Cfg.PreserveDates) {
@@ -1881,6 +2004,11 @@ function Start-Batch([string]$Mode, [string]$Kind = 'video') {
             Write-Host 'ffmpeg/ffprobe non trovati nel PATH: funzioni video non disponibili.' -ForegroundColor Red
             Wait-Enter; return
         }
+        $lutCheck = Get-ActiveLutPath
+        if (($Mode -eq 'master' -or $lutCheck) -and -not $script:HasLut3d) {
+            Write-Host 'Questa build di ffmpeg non include il filtro lut3d: impossibile applicare LUT.' -ForegroundColor Red
+            Wait-Enter; return
+        }
         if ($Mode -ne 'verify') {
             $enc = Resolve-Encoder
             if (-not $enc) {
@@ -1888,7 +2016,14 @@ function Start-Batch([string]$Mode, [string]$Kind = 'video') {
                 Wait-Enter; return
             }
         }
-        if ($Mode -ne 'compress' -and -not $script:HasVmaf) {
+        if ($Mode -eq 'master' -and -not $lutCheck) {
+            Write-Host 'Nessuna LUT 3D (.cube) attiva: seleziona o attiva una LUT prima di procedere.' -ForegroundColor Yellow
+            Start-Sleep -Milliseconds 900
+            Select-Lut
+            $lutCheck = Get-ActiveLutPath
+            if (-not $lutCheck) { return }
+        }
+        if ($Mode -in @('full', 'verify') -and -not $script:HasVmaf) {
             Write-Host 'Il tuo ffmpeg non include libvmaf: verifica non disponibile.' -ForegroundColor Red
             Wait-Enter; return
         }
@@ -1914,7 +2049,7 @@ function Start-Batch([string]$Mode, [string]$Kind = 'video') {
     }
 
     while ($true) {
-        $outRoot = if ($isAudio) { Get-OpusDir } else { Get-OutDir }
+        $outRoot = if ($isAudio) { Get-OpusDir } elseif ($Mode -eq 'master') { Get-MasterOutDir } else { Get-OutDir }
         $totalMB = [math]::Round((($files | Measure-Object Length -Sum).Sum) / 1MB, 1)
 
         if ($isAudio) {
@@ -1949,15 +2084,32 @@ function Start-Batch([string]$Mode, [string]$Kind = 'video') {
             Write-BoxLine -Text ("  Metadati          : {0}" -f $metaDesc) -Color Gray
             Write-BoxLine -Text ("  Copertina         : {0}" -f $(if ($script:Cfg.OpusCover) { 'cover.jpeg esportata per ogni cartella album' } else { 'disattivata' })) -Color Gray
         } else {
-            $modeDesc = switch ($Mode) { 'compress' { 'solo compressione' } 'full' { 'compressione + verifica VMAF + retry' } default { 'solo verifica' } }
+            $activeLut = Get-ActiveLutPath
+            $modeDesc = switch ($Mode) {
+                'compress' { 'solo compressione' }
+                'full'     { 'compressione + verifica VMAF + retry' }
+                'master'   { 'Master colorato (LUT + alta qualita'')' }
+                default    { 'solo verifica' }
+            }
             Write-BoxLine -Text ("  Modalita'         : {0}" -f $modeDesc) -Color White
             if ($enc) {
-                $encDesc = switch ($enc) {
-                    'nvenc' { "NVIDIA NVENC (CQ $($script:Cfg.NvencCq), preset $($script:Cfg.NvencPreset))" }
-                    'qsv'   { "Intel QSV (global_quality $($script:Cfg.QsvQuality))" }
-                    default { "x265 (CRF $($script:Cfg.X265Crf), preset $($script:Cfg.X265Preset))" }
+                $encDesc = if ($Mode -eq 'master') {
+                    switch ($enc) {
+                        'nvenc' { "NVIDIA NVENC (CQ $($script:Cfg.MasterNvencCq), preset $($script:Cfg.NvencPreset))" }
+                        'qsv'   { "Intel QSV (global_quality $($script:Cfg.MasterQsvQuality), veryslow)" }
+                        default { "x265 (CRF $($script:Cfg.MasterX265Crf), preset $($script:Cfg.X265Preset))" }
+                    }
+                } else {
+                    switch ($enc) {
+                        'nvenc' { "NVIDIA NVENC (CQ $($script:Cfg.NvencCq), preset $($script:Cfg.NvencPreset))" }
+                        'qsv'   { "Intel QSV (global_quality $($script:Cfg.QsvQuality))" }
+                        default { "x265 (CRF $($script:Cfg.X265Crf), preset $($script:Cfg.X265Preset))" }
+                    }
                 }
                 Write-BoxLine -Text ("  Encoder           : {0}" -f $encDesc) -Color Gray
+            }
+            if ($activeLut) {
+                Write-BoxLine -Text ("  LUT 3D            : {0} ({1})" -f [IO.Path]::GetFileName($activeLut), $script:Cfg.LutInterp) -Color Yellow
             }
             if ($Mode -ne 'verify') {
                 $aTxt = switch ($script:Cfg.AudioMode) {
@@ -1967,7 +2119,7 @@ function Start-Batch([string]$Mode, [string]$Kind = 'video') {
                 }
                 Write-BoxLine -Text ("  Audio             : {0}" -f $aTxt) -Color Gray
             }
-            if ($Mode -ne 'compress') {
+            if ($Mode -in @('full', 'verify') -or ($Mode -eq 'master' -and $script:HasVmaf)) {
                 Write-BoxLine -Text ("  Soglia VMAF       : {0}" -f $script:Cfg.VmafThreshold) -Color Gray
             }
         }
@@ -2015,7 +2167,7 @@ function Start-Batch([string]$Mode, [string]$Kind = 'video') {
         }
     }
 
-    $outRoot = if ($isAudio) { Get-OpusDir } else { Get-OutDir }
+    $outRoot = if ($isAudio) { Get-OpusDir } elseif ($Mode -eq 'master') { Get-MasterOutDir } else { Get-OutDir }
     New-Item -ItemType Directory -Force -Path $outRoot | Out-Null
     $results = New-Object System.Collections.Generic.List[object]
     $deletedCount = 0
@@ -2050,7 +2202,7 @@ function Start-Batch([string]$Mode, [string]$Kind = 'video') {
             Write-CenteredProgress -Current $i -Total $files.Count -FileName $f.Name
             $r = if ($isPhoto) { Invoke-PhotoJob -File $f -Mode $Mode -SrcRoot $srcRoot -OutRoot $outRoot }
                  else          { Invoke-VideoJob -File $f -Mode $Mode -Enc $enc -SrcRoot $srcRoot -OutRoot $outRoot }
-            if ($script:Cfg.DeleteOriginals -and $Mode -ne 'verify' -and $r.Status -in @('OK', 'COMPRESSO (non verificato)')) {
+            if ($script:Cfg.DeleteOriginals -and $Mode -ne 'verify' -and $r.Status -in @('OK', 'COMPRESSO (non verificato)', 'MASTER COLORATO (non verificato)')) {
                 if (Remove-SourceFile $f.FullName $dst) {
                     $deletedCount++
                     $r.Status = "$($r.Status) (orig. eliminato)"
@@ -2059,7 +2211,7 @@ function Start-Batch([string]$Mode, [string]$Kind = 'video') {
                 }
             }
             $results.Add($r)
-            $color = switch -Wildcard ($r.Status) { 'OK*' { 'Green' } 'COMPRESS*' { 'Green' } 'ESISTENTE' { 'DarkGray' } 'GIA*' { 'DarkGray' } default { 'Yellow' } }
+            $color = switch -Wildcard ($r.Status) { 'OK*' { 'Green' } 'COMPRESS*' { 'Green' } 'MASTER*' { 'Green' } 'ESISTENTE' { 'DarkGray' } 'GIA*' { 'DarkGray' } default { 'Yellow' } }
             $mTxt = if ($isPhoto) { "SSIM=$($r.SSIM)  meta=$($r.Meta)" } else { "VMAF=$($r.VMAF)" }
             Write-Host ("   -> {0}  {1} -> {2} MB  (-{3}%)  {4}" -f $r.Status, $r.InMB, $r.OutMB, $r.Saved, $mTxt) -ForegroundColor $color
         }
@@ -2194,6 +2346,7 @@ function Show-VideoTest {
         if ($first) { $default = $first.FullName }
     }
 
+    $lutPath = Get-ActiveLutPath
     Clear-Host
     Write-BoxTop
     Write-BoxLine -Text "TEST QUALITA VIDEO (CONFRONTO CQ / CRF)" -Align Center -Color Cyan
@@ -2201,6 +2354,9 @@ function Show-VideoTest {
     Write-BoxLine -Text "  Trascina un file video o premi Invio per usare il default." -Color Gray
     if ($default) {
         Write-BoxLine -Text ("  Default: {0}" -f (Split-Path $default -Leaf)) -Color DarkCyan
+    }
+    if ($lutPath) {
+        Write-BoxLine -Text ("  LUT attiva: {0} ({1})" -f [IO.Path]::GetFileName($lutPath), $script:Cfg.LutInterp) -Color Yellow
     }
     Write-BoxBottom
 
@@ -2251,7 +2407,7 @@ function Show-VideoTest {
             $outName = "test_q{0}{1}" -f $q, $f.Extension
             $dst = Join-Path $tmp $outName
 
-            if (-not (Invoke-Encode -Src $f.FullName -Dst $dst -Info $info -Enc $enc -Q $q -Duration $durSec)) {
+            if (-not (Invoke-Encode -Src $f.FullName -Dst $dst -Info $info -Enc $enc -Q $q -Duration $durSec -LutPath $lutPath)) {
                 Write-Host ("   errore nella codifica a q={0}" -f $q) -ForegroundColor Red
                 continue
             }
@@ -2273,7 +2429,7 @@ function Show-VideoTest {
             $vmaf = $null
             if ($script:HasVmaf) {
                 Write-Host '   calcolo VMAF ...' -ForegroundColor DarkGray
-                $vmaf = Measure-Vmaf -Dist $dst -Ref $f.FullName -Sub $script:Cfg.VmafSubsample -Duration $durSec
+                $vmaf = Measure-Vmaf -Dist $dst -Ref $f.FullName -Sub $script:Cfg.VmafSubsample -Duration $durSec -LutPath $lutPath -Info $info
             }
 
             $rows += [pscustomobject]@{
@@ -2424,6 +2580,132 @@ function Select-Folder {
     }
 }
 
+function Select-Lut {
+    $lutsFolder = Join-Path $scriptDir 'luts'
+    while ($true) {
+        $found = New-Object System.Collections.Generic.List[IO.FileInfo]
+        $seen = @{}
+        $searchRoots = @($lutsFolder)
+        if ($script:Cfg.SourceDir -and (Test-Path -LiteralPath $script:Cfg.SourceDir -PathType Container)) {
+            $searchRoots += $script:Cfg.SourceDir
+        }
+        foreach ($sr in $searchRoots) {
+            if (Test-Path -LiteralPath $sr -PathType Container) {
+                Get-ChildItem -LiteralPath $sr -File -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Extension.ToLower() -in @('.cube', '.3dl') } |
+                    Sort-Object Name | ForEach-Object {
+                        if (-not $seen.ContainsKey($_.FullName.ToLowerInvariant())) {
+                            $seen[$_.FullName.ToLowerInvariant()] = $true
+                            [void]$found.Add($_)
+                        }
+                    }
+            }
+        }
+
+        Clear-Host
+        Write-BoxTop
+        Write-BoxLine -Text "GESTIONE LUT 3D (.cube / .3dl)" -Align Center -Color Cyan
+        Write-BoxSep
+
+        $curPath = "$($script:Cfg.LutPath)".Trim()
+        $curOk = ($curPath -and (Test-Path -LiteralPath $curPath -PathType Leaf))
+        if ($script:Cfg.LutEnabled -and $curOk) {
+            Write-BoxLine -Text ("  Stato attuale : ATTIVA - {0}" -f [IO.Path]::GetFileName($curPath)) -Color Yellow
+            Write-BoxLine -Text ("  Percorso      : {0}" -f $curPath) -Color DarkGray
+        } elseif ($script:Cfg.LutEnabled -and $curPath) {
+            Write-BoxLine -Text ("  Stato attuale : ATTIVA ma file mancante ({0})" -f $curPath) -Color Red
+        } elseif ($curPath) {
+            Write-BoxLine -Text ("  Stato attuale : DISATTIVATA (salvata: {0})" -f [IO.Path]::GetFileName($curPath)) -Color Gray
+        } else {
+            Write-BoxLine -Text "  Stato attuale : DISATTIVATA (nessuna LUT selezionata)" -Color Gray
+        }
+        Write-BoxLine -Text ("  Interpolazione: {0}" -f $script:Cfg.LutInterp) -Color DarkGray
+        Write-BoxSep
+
+        if ($found.Count -gt 0) {
+            Write-BoxLine -Text "  LUT trovate (luts\ accanto allo script o cartella sorgente):" -Color DarkCyan
+            for ($idx = 0; $idx -lt $found.Count; $idx++) {
+                $item = $found[$idx]
+                $tag = if ($item.DirectoryName.Equals($lutsFolder, [StringComparison]::OrdinalIgnoreCase)) { 'luts\' } else { 'sorgente' }
+                Write-BoxLine -Text ("   [{0}] {1}  ({2})" -f ($idx + 1), $item.Name, $tag) -Color White
+            }
+        } else {
+            Write-BoxLine -Text "  Nessun file .cube trovato in:" -Color Yellow
+            Write-BoxLine -Text ("    {0}" -f $lutsFolder) -Color DarkGray
+            Write-BoxLine -Text "  Scarica la LUT ufficiale DJI (es. Osmo Action 4 D-Log M -> Rec.709)" -Color DarkGray
+            Write-BoxLine -Text "  da https://www.dji.com/it/lut e copiala in luts\ oppure usa [B]." -Color DarkGray
+        }
+
+        Write-BoxSep
+        if ($curPath) {
+            $togLabel = if ($script:Cfg.LutEnabled) { 'Disattiva LUT (mantieni file)' } else { 'Riattiva LUT corrente' }
+            Write-BoxLine -Text ("   [T] {0}" -f $togLabel) -Color Yellow
+        }
+        Write-BoxLine -Text "   [B] Sfoglia o incolla percorso file .cube / .3dl" -Color White
+        Write-BoxLine -Text "   [D] Disattiva e azzera LUT" -Color Gray
+        Write-BoxLine -Text "   [0] Torna indietro" -Color Cyan
+        Write-BoxBottom
+
+        $ans = (Read-BoxPrompt "Scelta").Trim()
+        $upper = $ans.ToUpperInvariant()
+        if ($upper -eq '0' -or $upper -eq 'Q') {
+            Save-Config
+            return
+        } elseif ($upper -eq 'T' -and $curPath) {
+            $script:Cfg.LutEnabled = -not [bool]$script:Cfg.LutEnabled
+            Save-Config
+        } elseif ($upper -eq 'D') {
+            $script:Cfg.LutEnabled = $false
+            $script:Cfg.LutPath = ''
+            Save-Config
+        } elseif ($upper -eq 'B') {
+            Write-Host "  Incolla il percorso del file .cube oppure premi INVIO per sfogliare:" -ForegroundColor DarkGray
+            $p = Read-BoxPrompt "File LUT"
+            if ([string]::IsNullOrWhiteSpace($p)) {
+                try {
+                    Add-Type -AssemblyName System.Windows.Forms
+                    $dlg = New-Object System.Windows.Forms.OpenFileDialog
+                    $dlg.Title = "Seleziona file LUT 3D (.cube / .3dl)"
+                    $dlg.Filter = "LUT 3D (*.cube;*.3dl)|*.cube;*.3dl|Tutti i file (*.*)|*.*"
+                    if (Test-Path -LiteralPath $lutsFolder -PathType Container) { $dlg.InitialDirectory = $lutsFolder }
+                    elseif ($script:Cfg.SourceDir -and (Test-Path -LiteralPath $script:Cfg.SourceDir -PathType Container)) { $dlg.InitialDirectory = $script:Cfg.SourceDir }
+                    $form = New-Object System.Windows.Forms.Form
+                    $form.TopMost = $true
+                    $res = $dlg.ShowDialog($form)
+                    $form.Dispose()
+                    if ($res -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.FileName) {
+                        $p = $dlg.FileName
+                    }
+                    $dlg.Dispose()
+                } catch {
+                    Write-Host "  Impossibile aprire la finestra di selezione file." -ForegroundColor Yellow
+                    Start-Sleep -Seconds 1
+                }
+            }
+            $p = "$p".Trim().Trim('"').Trim("'")
+            if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) {
+                $script:Cfg.LutPath = (Resolve-Path -LiteralPath $p).Path
+                $script:Cfg.LutEnabled = $true
+                Save-Config
+                Write-Host ("  LUT attivata: {0}" -f [IO.Path]::GetFileName($script:Cfg.LutPath)) -ForegroundColor Green
+                Start-Sleep -Milliseconds 700
+            } elseif ($p) {
+                Write-Host "  File LUT non trovato." -ForegroundColor Yellow
+                Start-Sleep -Seconds 1
+            }
+        } else {
+            $num = 0
+            if ([int]::TryParse($ans, [ref]$num) -and $num -ge 1 -and $num -le $found.Count) {
+                $script:Cfg.LutPath = $found[$num - 1].FullName
+                $script:Cfg.LutEnabled = $true
+                Save-Config
+                Write-Host ("  LUT attivata: {0}" -f $found[$num - 1].Name) -ForegroundColor Green
+                Start-Sleep -Milliseconds 700
+            }
+        }
+    }
+}
+
 function Show-SettingsMenu {
     while ($true) {
         Clear-Host
@@ -2441,6 +2723,16 @@ function Show-SettingsMenu {
         Write-BoxLine -Text ("   [7] Soglia VMAF           : {0}" -f $script:Cfg.VmafThreshold) -Color White
         Write-BoxLine -Text ("   [8] Precisione VMAF       : 1 frame ogni {0}" -f $script:Cfg.VmafSubsample) -Color White
         Write-BoxLine -Text ("   [9] Retry automatico      : {0}  (max {1} tentativi)" -f (Format-OnOff $script:Cfg.AutoRetry), $script:Cfg.MaxRetries) -Color White
+        $lutSummary = if ($script:Cfg.LutEnabled -and $script:Cfg.LutPath) {
+            "ON ($([IO.Path]::GetFileName($script:Cfg.LutPath)))"
+        } elseif ($script:Cfg.LutEnabled) {
+            "ON (nessun file!)"
+        } else {
+            "OFF"
+        }
+        Write-BoxLine -Text ("   [T] LUT 3D (.cube)        : {0}" -f $lutSummary) -Color $(if ($script:Cfg.LutEnabled) { 'Yellow' } else { 'White' })
+        Write-BoxLine -Text ("   [U] Interpolazione LUT    : {0}  (tetrahedral | trilinear | pyramid | prism)" -f $script:Cfg.LutInterp) -Color White
+        Write-BoxLine -Text ("   [V] Qualita' Master LUT   : QSV {0} | NVENC CQ {1} | x265 CRF {2}" -f $script:Cfg.MasterQsvQuality, $script:Cfg.MasterNvencCq, $script:Cfg.MasterX265Crf) -Color White
 
         Write-BoxLine -Text "  FOTO (JPEG)" -Color DarkCyan
         Write-BoxLine -Text ("   [G] Qualita' foto (JPEG)  : {0}  (90 archivio; piu' basso = piu' piccolo)" -f $script:Cfg.PhotoQuality) -Color White
@@ -2491,6 +2783,16 @@ function Show-SettingsMenu {
             '9' {
                 $script:Cfg.AutoRetry = -not $script:Cfg.AutoRetry
                 if ($script:Cfg.AutoRetry) { $script:Cfg.MaxRetries = Read-IntRange 'Tentativi massimi' $script:Cfg.MaxRetries 1 5 }
+            }
+            'T' { Select-Lut }
+            'U' {
+                $li = (Read-Default 'Interpolazione LUT (tetrahedral/trilinear/pyramid/prism/nearest)' $script:Cfg.LutInterp).ToLowerInvariant()
+                if ($li -in @('tetrahedral', 'trilinear', 'pyramid', 'prism', 'nearest')) { $script:Cfg.LutInterp = $li }
+            }
+            'V' {
+                $script:Cfg.MasterQsvQuality = Read-IntRange 'Master LUT - Qualita QSV (10-24)' $script:Cfg.MasterQsvQuality 10 24
+                $script:Cfg.MasterNvencCq    = Read-IntRange 'Master LUT - Qualita NVENC CQ (10-24)' $script:Cfg.MasterNvencCq 10 24
+                $script:Cfg.MasterX265Crf    = Read-IntRange 'Master LUT - Qualita x265 CRF (10-24)' $script:Cfg.MasterX265Crf 10 24
             }
             'A' { $script:Cfg.Recurse = -not $script:Cfg.Recurse }
             'B' { $script:Cfg.Overwrite = -not $script:Cfg.Overwrite }
@@ -2591,6 +2893,30 @@ function Show-MainMenu {
         }
         Write-BoxBadgedLine -Label 'VMAF' -Badge $vmafBadge -BadgeColor $vmafBadgeCol -Detail $vmafDetail
 
+        # Status badge 4: LUT 3D
+        $lutBadge = 'OFF'
+        $lutBadgeCol = 'DarkGray'
+        $lutDetail = 'Nessuna LUT attiva (usa [13] per DJI D-Log M -> Rec.709)'
+        if (-not $script:HasFfmpeg -or -not $script:HasLut3d) {
+            $lutBadge = 'NO'
+            $lutBadgeCol = 'DarkGray'
+            $lutDetail = 'Filtro lut3d non disponibile in ffmpeg'
+        } elseif ($script:Cfg.LutEnabled) {
+            $lutFile = "$($script:Cfg.LutPath)".Trim()
+            if ($lutFile -and (Test-Path -LiteralPath $lutFile -PathType Leaf)) {
+                $lutBadge = 'ATTIVA'
+                $lutBadgeCol = 'Yellow'
+                $lutDetail = ("{0} ({1})" -f [IO.Path]::GetFileName($lutFile), $script:Cfg.LutInterp)
+            } else {
+                $lutBadge = 'MANCANTE'
+                $lutBadgeCol = 'Red'
+                $lutDetail = if ($lutFile) { "$([IO.Path]::GetFileName($lutFile)) (file non trovato!)" } else { 'Nessun file selezionato (usa [13])' }
+            }
+        } elseif (-not [string]::IsNullOrWhiteSpace("$($script:Cfg.LutPath)")) {
+            $lutDetail = ("Disattivata (salvata: {0})" -f [IO.Path]::GetFileName("$($script:Cfg.LutPath)"))
+        }
+        Write-BoxBadgedLine -Label 'LUT' -Badge $lutBadge -BadgeColor $lutBadgeCol -Detail $lutDetail -DetailColor $(if ($lutBadge -eq 'ATTIVA') { 'Yellow' } else { 'Gray' })
+
         # Status badge 4: Foto
         $photoBadge = if (-not $script:MagickExe) { 'NO' } elseif (-not $script:MagickSsim) { 'SENZA SSIM' } else { 'OK' }
         $photoBadgeCol = if (-not $script:MagickExe) { 'DarkGray' } elseif (-not $script:MagickSsim) { 'Yellow' } else { 'Green' }
@@ -2620,11 +2946,13 @@ function Show-MainMenu {
         Write-BoxLine -Text "   [1] Scegli cartella sorgente (trascina o premi Invio per sfogliare)" -Color White
         Write-BoxLine -Text "   [2] Analizza cartella (elenco video, foto e riepilogo libreria audio)" -Color White
 
-        Write-BoxLine -Text "  VIDEO (HEVC + VMAF)" -Color DarkCyan
+        Write-BoxLine -Text "  VIDEO (HEVC + VMAF + LUT)" -Color DarkCyan
         Write-BoxLine -Text "   [3] Comprimi VIDEO (solo compressione)" -Color White
         Write-BoxTwoCol -Left "   [4] Comprimi VIDEO + verifica VMAF + retry auto" -Right "*consigliato  " -LeftColor White -RightColor Green
         Write-BoxLine -Text "   [5] Solo verifica VIDEO (output gia' presenti)" -Color White
         Write-BoxLine -Text "   [11] Test qualita' su un VIDEO (confronto di piu' valori CQ/CRF)" -Color White
+        Write-BoxLine -Text "   [12] Master colorato (applica LUT alta qualita', cartella colored)" -Color White
+        Write-BoxLine -Text "   [13] Gestisci LUT 3D .cube (attiva/disattiva o scegli file)" -Color Yellow
 
         Write-BoxLine -Text "  FOTO (JPEG + SSIM)" -Color DarkCyan
         Write-BoxLine -Text "   [7] Comprimi FOTO JPEG (+ verifica SSIM e metadati + retry)" -Color White
@@ -2646,6 +2974,8 @@ function Show-MainMenu {
             '4'  { Start-Batch 'full' }
             '5'  { Start-Batch 'verify' }
             '11' { Show-VideoTest }
+            '12' { Start-Batch 'master' }
+            '13' { Select-Lut }
             '6'  { Show-SettingsMenu }
             '7'  { Start-Batch 'full' 'photo' }
             '8'  { Start-Batch 'verify' 'photo' }

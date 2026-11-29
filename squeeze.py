@@ -95,6 +95,12 @@ cfg = {
     'PhotoVerify': True,
     'PhotoExtensions': ['.jpg', '.jpeg'],
     'Extensions': ['.mp4', '.mov'],
+    'LutEnabled': False,
+    'LutPath': '',
+    'LutInterp': 'tetrahedral',
+    'MasterNvencCq': 16,
+    'MasterQsvQuality': 16,
+    'MasterX265Crf': 14,
     'AudioFormat': 'opus',
     'AudioLayout': 'mirror',
     'AudioOutDir': '',
@@ -131,6 +137,9 @@ def import_config():
             cfg['AudioFormat'] = 'opus'
         if cfg.get('AudioLayout') not in ('mirror', 'artist_album'):
             cfg['AudioLayout'] = 'mirror'
+        cfg['LutEnabled'] = bool(cfg.get('LutEnabled', False))
+        if cfg.get('LutInterp') not in ('tetrahedral', 'trilinear', 'pyramid', 'prism', 'nearest'):
+            cfg['LutInterp'] = 'tetrahedral'
     except Exception:
         return
     if path != config_path:
@@ -270,6 +279,56 @@ def get_out_dir():
         return cfg['OutDir'].rstrip('/\\')
     return str(Path(cfg['SourceDir']) / 'out')
 
+def get_master_out_dir():
+    if cfg['OutDir']:
+        return str(Path(cfg['OutDir'].rstrip('/\\')) / 'colored')
+    return str(Path(cfg['SourceDir']) / 'colored')
+
+def get_active_lut_path():
+    if not bool(cfg.get('LutEnabled', False)):
+        return None
+    p = str(cfg.get('LutPath') or '').strip()
+    if p and os.path.isfile(p):
+        return p
+    return None
+
+def format_lut_filter_path(path):
+    s = str(path).replace('\\', '/')
+    # Due livelli di escaping libavfilter: Level 1 (grafo: \, \; \[ \] \\) + Level 2 (opzione lut3d: \: \')
+    s = s.replace(':', '\\\\:').replace("'", "\\\\\\'")
+    for ch in (',', ';', '[', ']'):
+        s = s.replace(ch, '\\' + ch)
+    return s
+
+def get_lut_filter_chain(lut_path, info=None, out_pix_fmt='', fallback=False):
+    esc = format_lut_filter_path(lut_path)
+    interp = cfg.get('LutInterp', 'tetrahedral')
+    if interp not in ('tetrahedral', 'trilinear', 'pyramid', 'prism', 'nearest'):
+        interp = 'tetrahedral'
+    if fallback:
+        chain = f"format=rgb48le,lut3d=file={esc}:interp={interp},setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+        if out_pix_fmt:
+            chain += f",format={out_pix_fmt}"
+        return chain
+    sp = str((info or {}).get('Space') or 'bt709').lower()
+    if sp in ('bt2020nc', 'bt2020c'):
+        in_mat = 'bt2020'
+    elif sp in ('smpte170m', 'bt470bg'):
+        in_mat = 'bt601'
+    else:
+        in_mat = 'bt709'
+    rng = str((info or {}).get('Range') or 'tv').lower()
+    in_rng = 'full' if rng == 'pc' else 'tv'
+    chain = (
+        f"scale=in_color_matrix={in_mat}:in_range={in_rng}:flags=accurate_rnd+full_chroma_int,"
+        f"format=gbrp10le,lut3d=file={esc}:interp={interp},"
+        f"scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,"
+        f"setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+    )
+    if out_pix_fmt:
+        chain += f",format={out_pix_fmt}"
+    return chain
+
 def get_audio_format_spec(fmt=None):
     if not fmt:
         fmt = cfg.get('AudioFormat', 'opus')
@@ -354,6 +413,7 @@ def format_table(rows, columns):
 # ----------------------------------------------------------------------------
 has_x265 = False
 has_vmaf = False
+has_lut3d = False
 nvenc_works = False
 qsv_works = False
 has_opus = False
@@ -366,7 +426,7 @@ magick_ssim = False
 exiftool_exe = None
 
 def test_tools():
-    global has_ffmpeg, has_x265, has_vmaf, nvenc_works, qsv_works, has_opus, has_mp3, has_aac, magick_exe, magick_ssim, exiftool_exe
+    global has_ffmpeg, has_x265, has_vmaf, has_lut3d, nvenc_works, qsv_works, has_opus, has_mp3, has_aac, magick_exe, magick_ssim, exiftool_exe
     
     has_ffmpeg = bool(shutil.which('ffmpeg') and shutil.which('ffprobe'))
     magick_exe = shutil.which('magick')
@@ -384,6 +444,7 @@ def test_tools():
             flt = flt_res.stdout + flt_res.stderr
             has_x265 = 'libx265' in enc
             has_vmaf = 'libvmaf' in flt
+            has_lut3d = bool(re.search(r'\blut3d\b', flt))
             has_opus = 'libopus' in enc
             has_mp3 = 'libmp3lame' in enc
             has_aac = bool(re.search(r'\baac\b', enc))
@@ -491,7 +552,9 @@ def get_video_info(path):
         'Prim': s.get('color_primaries')
     }
 
-def get_color_args(info):
+def get_color_args(info, lut_active=False):
+    if lut_active:
+        return ['-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709', '-color_range', 'tv']
     a = []
     if info.get('Prim') and info['Prim'] != 'unknown':
         a.extend(['-color_primaries', info['Prim']])
@@ -544,6 +607,8 @@ def get_media_files(kind='video'):
 
     exclude = [
         get_out_dir(),
+        get_master_out_dir(),
+        str(src / 'colored'),
         get_opus_dir(),
         str(src / 'opus'),
         str(src / 'm4a'),
@@ -570,12 +635,13 @@ def get_media_files(kind='video'):
 # ----------------------------------------------------------------------------
 #  ENCODE
 # ----------------------------------------------------------------------------
-def invoke_encode(src, dst, info, enc, q, duration=0):
+def invoke_encode(src, dst, info, enc, q, duration=0, lut_path=''):
     part = dst + ".part"
     fmt = 'mov' if dst.lower().endswith('.mov') else 'mp4'
     pix_fmt = str(info.get('PixFmt') or '')
     is10 = '10' in pix_fmt
     chroma_non420 = ('422' in pix_fmt or '444' in pix_fmt)
+    has_lut = bool(str(lut_path or '').strip())
 
     base = ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-stats', '-y']
     maps = ['-map', '0:V:0', '-map', '0:a?', '-dn', '-map_metadata', '0']
@@ -584,7 +650,7 @@ def invoke_encode(src, dst, info, enc, q, duration=0):
     if test_audio_to_aac(info):
         audio = ['-c:a', 'aac', '-b:a', f"{cfg['AacBitrate']}k"]
         
-    mux = ['-movflags', 'use_metadata_tags+faststart', '-tag:v', 'hvc1'] + get_color_args(info) + audio + ['-f', fmt]
+    mux = ['-movflags', 'use_metadata_tags+faststart', '-tag:v', 'hvc1'] + get_color_args(info, has_lut) + audio + ['-f', fmt]
     dur_arg = ['-t', str(duration)] if duration > 0 else []
 
     attempts = []
@@ -597,31 +663,46 @@ def invoke_encode(src, dst, info, enc, q, duration=0):
                    '-multipass', 'fullres', '-rc-lookahead', '32', '-spatial-aq', '1', '-temporal-aq', '1']
         venc_safe = ['-c:v', 'hevc_nvenc', '-profile:v', prof, '-preset', preset,
                      '-rc', 'vbr', '-cq', str(q), '-b:v', '0']
-        if not chroma_non420:
-            attempts.append({'pre': ['-hwaccel', 'cuda', '-hwaccel_output_format', 'cuda'], 'vf': [], 'venc': venc_hq})
-        attempts.append({'pre': [], 'vf': ['-vf', f"format={sw_fmt}"], 'venc': venc_hq})
-        attempts.append({'pre': [], 'vf': ['-vf', f"format={sw_fmt}"], 'venc': venc_safe})
+        if has_lut:
+            vf1 = get_lut_filter_chain(lut_path, info, out_pix_fmt=sw_fmt)
+            vf2 = get_lut_filter_chain(lut_path, info, out_pix_fmt=sw_fmt, fallback=True)
+            attempts.append({'pre': [], 'vf': ['-vf', vf1], 'venc': venc_hq})
+            attempts.append({'pre': [], 'vf': ['-vf', vf2], 'venc': venc_safe})
+        else:
+            if not chroma_non420:
+                attempts.append({'pre': ['-hwaccel', 'cuda', '-hwaccel_output_format', 'cuda'], 'vf': [], 'venc': venc_hq})
+            attempts.append({'pre': [], 'vf': ['-vf', f"format={sw_fmt}"], 'venc': venc_hq})
+            attempts.append({'pre': [], 'vf': ['-vf', f"format={sw_fmt}"], 'venc': venc_safe})
     elif enc == 'qsv':
         prof = 'main10' if is10 else 'main'
         sw_fmt = 'p010le' if is10 else 'nv12'
         venc = ['-c:v', 'hevc_qsv', '-profile:v', prof, '-preset', 'veryslow', '-global_quality', str(q), '-look_ahead', '1']
-        
-        if not chroma_non420:
-            a1_pre = ['-hwaccel', 'qsv', '-hwaccel_output_format', 'qsv']
-            if os.path.exists('/dev/dri/renderD128'):
-                a1_pre.extend(['-qsv_device', '/dev/dri/renderD128'])
-            attempts.append({'pre': a1_pre, 'vf': [], 'venc': venc})
-            
-        a2_pre = []
-        if os.path.exists('/dev/dri/renderD128'):
-            a2_pre = ['-qsv_device', '/dev/dri/renderD128']
-        attempts.append({'pre': a2_pre, 'vf': ['-vf', f"format={sw_fmt}"], 'venc': venc})
+        venc_safe = ['-c:v', 'hevc_qsv', '-profile:v', prof, '-preset', 'veryslow', '-global_quality', str(q)]
+        qsv_pre = ['-qsv_device', '/dev/dri/renderD128'] if os.path.exists('/dev/dri/renderD128') else []
+
+        if has_lut:
+            vf1 = get_lut_filter_chain(lut_path, info, out_pix_fmt=sw_fmt)
+            vf2 = get_lut_filter_chain(lut_path, info, out_pix_fmt=sw_fmt, fallback=True)
+            attempts.append({'pre': list(qsv_pre), 'vf': ['-vf', vf1], 'venc': venc})
+            attempts.append({'pre': list(qsv_pre), 'vf': ['-vf', vf2], 'venc': venc})
+            attempts.append({'pre': list(qsv_pre), 'vf': ['-vf', vf2], 'venc': venc_safe})
+        else:
+            if not chroma_non420:
+                a1_pre = ['-hwaccel', 'qsv', '-hwaccel_output_format', 'qsv'] + qsv_pre
+                attempts.append({'pre': a1_pre, 'vf': [], 'venc': venc})
+            attempts.append({'pre': list(qsv_pre), 'vf': ['-vf', f"format={sw_fmt}"], 'venc': venc})
     else:
         pix = 'yuv420p10le' if is10 else 'yuv420p'
         if not chroma_non420 and info.get('PixFmt'):
             pix = info['PixFmt']
         venc = ['-c:v', 'libx265', '-preset', cfg['X265Preset'], '-crf', str(q), '-pix_fmt', pix, '-x265-params', 'log-level=error']
-        attempts.append({'pre': [], 'vf': [], 'venc': venc})
+        if has_lut:
+            vf1 = get_lut_filter_chain(lut_path, info, out_pix_fmt=pix)
+            vf2 = get_lut_filter_chain(lut_path, info, out_pix_fmt=pix, fallback=True)
+            attempts.append({'pre': [], 'vf': ['-vf', vf1], 'venc': venc})
+            attempts.append({'pre': [], 'vf': ['-vf', vf2], 'venc': venc})
+        else:
+            attempts.append({'pre': [], 'vf': [], 'venc': venc})
 
     try:
         for a in attempts:
@@ -647,8 +728,30 @@ def invoke_encode(src, dst, info, enc, q, duration=0):
 # ----------------------------------------------------------------------------
 #  VMAF
 # ----------------------------------------------------------------------------
-def measure_vmaf(dist, ref, sub, duration=0):
+def measure_vmaf(dist, ref, sub, duration=0, lut_path='', info=None):
     threads = os.cpu_count() or 4
+    has_lut = bool(str(lut_path or '').strip())
+    dur_arg = ['-t', str(duration)] if duration > 0 else []
+
+    if has_lut:
+        vmaf_pix = 'yuv420p10le' if (info and '10' in str(info.get('PixFmt') or '')) else 'yuv420p'
+        chains = [
+            get_lut_filter_chain(lut_path, info, out_pix_fmt=vmaf_pix),
+            get_lut_filter_chain(lut_path, info, out_pix_fmt=vmaf_pix, fallback=True),
+        ]
+        for ref_lut in chains:
+            filter_str = f"[1:v:0]{ref_lut}[ref];[0:v:0][ref]libvmaf=n_threads={threads}:n_subsample={sub}"
+            ff_args = ['ffmpeg', '-hide_banner', '-nostats', '-i', dist, '-i', ref] + \
+                      dur_arg + ['-lavfi', filter_str, '-an', '-sn', '-dn', '-f', 'null', '-']
+            try:
+                res = subprocess.run(ff_args, capture_output=True, text=True)
+                m = re.search(r'VMAF score:\s*([\d\.,]+)', res.stdout + "\n" + res.stderr)
+                if m:
+                    return float(m.group(1).replace(',', '.'))
+            except Exception:
+                pass
+        return None
+
     filter_str = f"[0:v:0][1:v:0]libvmaf=n_threads={threads}:n_subsample={sub}"
     
     hwaccels = []
@@ -657,8 +760,6 @@ def measure_vmaf(dist, ref, sub, duration=0):
     if qsv_works:
         hwaccels.append('qsv')
     hwaccels.append('none')
-
-    dur_arg = ['-t', str(duration)] if duration > 0 else []
 
     for hw in hwaccels:
         pre = []
@@ -699,7 +800,20 @@ def invoke_video_job(file_path, mode, enc, src_root, out_root):
         row['Status'] = 'ERRORE: nessun video'
         return row
 
-    if enc == 'nvenc':
+    lut_path = get_active_lut_path() or ''
+    has_lut = bool(lut_path)
+    if mode == 'master' and not has_lut:
+        row['Status'] = 'ERRORE: nessuna LUT attiva'
+        return row
+
+    if mode == 'master':
+        if enc == 'nvenc':
+            q = int(cfg['MasterNvencCq']); q_min = 10; q_step = 2
+        elif enc == 'qsv':
+            q = int(cfg['MasterQsvQuality']); q_min = 10; q_step = 2
+        else:
+            q = int(cfg['MasterX265Crf']); q_min = 10; q_step = 2
+    elif enc == 'nvenc':
         q = int(cfg['NvencCq'])
         q_min = 14
         q_step = 3
@@ -723,12 +837,13 @@ def invoke_video_job(file_path, mode, enc, src_root, out_root):
         row['Status'] = 'ESISTENTE'
     else:
         os.makedirs(os.path.dirname(dst), exist_ok=True)
-        print_color(f"   encode q={q} ({enc}) ...", GRAY)
+        lut_note = f" + LUT {os.path.basename(lut_path)}" if has_lut else ''
+        print_color(f"   encode q={q} ({enc}{lut_note}) ...", GRAY)
         pix_fmt_str = str(info.get('PixFmt') or '')
         if '422' in pix_fmt_str or '444' in pix_fmt_str:
             print_color(f"   nota: sorgente {info.get('PixFmt')} -> convertita a 4:2:0 (compatibile con tutti i player)", YELLOW)
         
-        if not invoke_encode(src_str, dst, info, enc, q):
+        if not invoke_encode(src_str, dst, info, enc, q, lut_path=lut_path):
             row['Status'] = 'ERRORE ffmpeg'
             return row
         
@@ -736,9 +851,10 @@ def invoke_video_job(file_path, mode, enc, src_root, out_root):
         row['Quality'] = q
         row['Audio'] = f"AAC {cfg['AacBitrate']}k" if test_audio_to_aac(info) else 'copia'
 
-    if mode in ['full', 'verify']:
+    do_verify = (mode in ['full', 'verify']) or (mode == 'master' and has_vmaf)
+    if do_verify:
         print_color('   verifica VMAF ...', GRAY)
-        v = measure_vmaf(dst, src_str, cfg['VmafSubsample'])
+        v = measure_vmaf(dst, src_str, cfg['VmafSubsample'], lut_path=lut_path, info=info)
         tries = 0
         while encoded_now and cfg['AutoRetry'] and v is not None and v < cfg['VmafThreshold'] and tries < cfg['MaxRetries']:
             new_q = q - q_step
@@ -746,11 +862,11 @@ def invoke_video_job(file_path, mode, enc, src_root, out_root):
                 break
             print_color(f"   VMAF {v:.2f} < {cfg['VmafThreshold']}: riprovo con q={new_q}", YELLOW)
             q = new_q
-            if not invoke_encode(src_str, dst, info, enc, q):
+            if not invoke_encode(src_str, dst, info, enc, q, lut_path=lut_path):
                 break
             row['Quality'] = q
             tries += 1
-            v = measure_vmaf(dst, src_str, cfg['VmafSubsample'])
+            v = measure_vmaf(dst, src_str, cfg['VmafSubsample'], lut_path=lut_path, info=info)
             
         row['VMAF'] = round(v, 2) if v is not None else None
         if v is None:
@@ -760,14 +876,15 @@ def invoke_video_job(file_path, mode, enc, src_root, out_root):
         else:
             row['Status'] = 'OK'
     elif encoded_now:
-        row['Status'] = 'COMPRESSO (non verificato)'
+        row['Status'] = 'MASTER COLORATO (non verificato)' if mode == 'master' else 'COMPRESSO (non verificato)'
 
     if os.path.exists(dst):
         out_len = os.path.getsize(dst)
         row['OutMB'] = round(out_len / (1024*1024), 1)
         row['Saved'] = round((1 - out_len / f_size) * 100, 0)
+        allow_larger = (mode == 'master') or has_lut
         
-        if encoded_now and out_len >= f_size:
+        if encoded_now and not allow_larger and out_len >= f_size:
             os.remove(dst)
             row['Status'] = 'SALTATO: output piu grande'
             row['OutMB'] = None
@@ -1848,12 +1965,23 @@ def start_batch(mode, kind='video'):
         if not has_ffmpeg:
             print_color('ffmpeg/ffprobe non trovati nel PATH: funzioni video non disponibili.', RED)
             wait_enter(); return
+        lut_check = get_active_lut_path()
+        if (mode == 'master' or lut_check) and not has_lut3d:
+            print_color('Questa build di ffmpeg non include il filtro lut3d: impossibile applicare LUT.', RED)
+            wait_enter(); return
         if mode != 'verify':
             enc = resolve_encoder()
             if not enc:
                 print_color('Nessun encoder disponibile con la scelta attuale (vedi [6] Impostazioni).', RED)
                 wait_enter(); return
-        if mode != 'compress' and not has_vmaf:
+        if mode == 'master' and not lut_check:
+            print_color('Nessuna LUT 3D (.cube) attiva: seleziona o attiva una LUT prima di procedere.', YELLOW)
+            time.sleep(0.9)
+            select_lut()
+            lut_check = get_active_lut_path()
+            if not lut_check:
+                return
+        if mode in ('full', 'verify') and not has_vmaf:
             print_color('Il tuo ffmpeg non include libvmaf: verifica non disponibile.', RED)
             wait_enter(); return
 
@@ -1875,7 +2003,7 @@ def start_batch(mode, kind='video'):
         audio_infos = [get_audio_info(str(f)) for f in files]
 
     while True:
-        out_root = get_opus_dir() if is_audio else get_out_dir()
+        out_root = get_opus_dir() if is_audio else (get_master_out_dir() if mode == 'master' else get_out_dir())
         audio_spec = get_audio_format_spec(cfg['AudioFormat']) if is_audio else None
         if is_audio:
             fb_artist = cfg.get('AudioFallbackArtist') or 'Unknown'
@@ -1907,23 +2035,38 @@ def start_batch(mode, kind='video'):
             write_box_line(f"  Metadati          : {meta_desc}", color=GRAY)
             write_box_line(f"  Copertina         : {'cover.jpeg per cartella album (incorporata o da cartella)' if cfg['OpusCover'] else 'disattivata'}", color=GRAY)
         else:
+            active_lut = get_active_lut_path()
             write_box_line(f"  File da elaborare : {len(files)} ({total_mb} MB)")
-            modes_map = {'compress': 'solo compressione', 'full': 'compressione + verifica VMAF + retry', 'verify': 'solo verifica'}
+            modes_map = {
+                'compress': 'solo compressione',
+                'full': 'compressione + verifica VMAF + retry',
+                'master': "Master colorato (LUT + alta qualita')",
+                'verify': 'solo verifica'
+            }
             write_box_line(f"  Modalita'         : {modes_map.get(mode, mode)}")
             if enc:
-                if enc == 'nvenc':
+                if mode == 'master':
+                    if enc == 'nvenc':
+                        enc_desc = f"NVIDIA NVENC (CQ {cfg['MasterNvencCq']}, preset {cfg['NvencPreset']})"
+                    elif enc == 'qsv':
+                        enc_desc = f"Intel QSV (global_quality {cfg['MasterQsvQuality']}, veryslow)"
+                    else:
+                        enc_desc = f"x265 (CRF {cfg['MasterX265Crf']}, preset {cfg['X265Preset']})"
+                elif enc == 'nvenc':
                     enc_desc = f"NVIDIA NVENC (CQ {cfg['NvencCq']}, preset {cfg['NvencPreset']})"
                 elif enc == 'qsv':
                     enc_desc = f"Intel QSV (global_quality {cfg['QsvQuality']})"
                 else:
                     enc_desc = f"x265 (CRF {cfg['X265Crf']}, preset {cfg['X265Preset']})"
                 write_box_line(f"  Encoder           : {enc_desc}", color=GRAY)
+            if active_lut:
+                write_box_line(f"  LUT 3D            : {os.path.basename(active_lut)} ({cfg['LutInterp']})", color=YELLOW)
             if mode != 'verify':
                 if cfg['AudioMode'] == 'copy': a_txt = 'copia originale'
                 elif cfg['AudioMode'] == 'aac': a_txt = f"AAC {cfg['AacBitrate']}k"
                 else: a_txt = f"auto (PCM -> AAC {cfg['AacBitrate']}k, altri in copia)"
                 write_box_line(f"  Audio             : {a_txt}", color=GRAY)
-            if mode != 'compress':
+            if mode in ('full', 'verify') or (mode == 'master' and has_vmaf):
                 write_box_line(f"  Soglia VMAF       : {cfg['VmafThreshold']}", color=GRAY)
 
         del_col = YELLOW if cfg['DeleteOriginals'] else GRAY
@@ -1983,7 +2126,7 @@ def start_batch(mode, kind='video'):
                 r = invoke_video_job(f, mode, enc, src_root, out_root)
 
         if mode != 'verify' and cfg['DeleteOriginals']:
-            if r['Status'] in ('OK', 'COMPRESSO (non verificato)'):
+            if r['Status'] in ('OK', 'COMPRESSO (non verificato)', 'MASTER COLORATO (non verificato)'):
                 src_to_del = r[' _SrcPath'] if ' _SrcPath' in r else r.get('_SrcPath', str(f))
                 dst_created = r.get('_DstPath') or os.path.join(out_root, str(f)[len(src_root):].lstrip('/\\'))
                 if remove_source_file(src_to_del, dst_created):
@@ -1999,7 +2142,7 @@ def start_batch(mode, kind='video'):
         results.append(r)
 
         st = r['Status']
-        if 'OK' in st or 'COMPRESS' in st: color = GREEN
+        if 'OK' in st or 'COMPRESS' in st or 'MASTER' in st: color = GREEN
         elif 'ESISTENTE' in st or 'GIA' in st: color = GRAY
         else: color = YELLOW
 
@@ -2151,6 +2294,7 @@ def show_video_test():
         if vids:
             default = str(vids[0])
 
+    lut_path = get_active_lut_path() or ''
     clear_screen()
     write_box_top()
     write_box_line("TEST QUALITA VIDEO (CONFRONTO CQ / CRF)", align="Center", color=CYAN)
@@ -2158,6 +2302,8 @@ def show_video_test():
     write_box_line("  Trascina un file video o premi Invio per usare il default.", color=GRAY)
     if default:
         write_box_line(f"  Default: {os.path.basename(default)}", color=CYAN)
+    if lut_path:
+        write_box_line(f"  LUT attiva: {os.path.basename(lut_path)} ({cfg['LutInterp']})", color=YELLOW)
     write_box_bottom()
 
     r = read_box_prompt("Video di prova")
@@ -2208,7 +2354,7 @@ def show_video_test():
             out_ext = Path(r).suffix
             dst = os.path.join(tmp, f"test_q{q}{out_ext}")
 
-            if not invoke_encode(src=r, dst=dst, info=info, enc=enc, q=q, duration=dur_sec):
+            if not invoke_encode(src=r, dst=dst, info=info, enc=enc, q=q, duration=dur_sec, lut_path=lut_path):
                 print_color(f"   errore nella codifica a q={q}", RED)
                 continue
 
@@ -2226,7 +2372,7 @@ def show_video_test():
             vmaf = None
             if has_vmaf:
                 print_color('   calcolo VMAF ...', GRAY)
-                vmaf = measure_vmaf(dist=dst, ref=r, sub=cfg['VmafSubsample'], duration=dur_sec)
+                vmaf = measure_vmaf(dist=dst, ref=r, sub=cfg['VmafSubsample'], duration=dur_sec, lut_path=lut_path, info=info)
 
             rows.append({
                 'CQ/CRF': q,
@@ -2403,6 +2549,132 @@ def select_folder():
         print_color("\nPercorso non valido o cartella non trovata.", YELLOW)
         wait_enter()
 
+def select_lut():
+    luts_folder = script_dir / 'luts'
+    while True:
+        found = []
+        seen = set()
+        search_roots = [luts_folder]
+        if cfg['SourceDir'] and os.path.isdir(cfg['SourceDir']):
+            search_roots.append(Path(cfg['SourceDir']))
+        for sr in search_roots:
+            if sr.is_dir():
+                for item in sorted(sr.iterdir(), key=lambda p: p.name.lower()):
+                    if item.is_file() and item.suffix.lower() in ('.cube', '.3dl'):
+                        k = str(item.resolve()).lower() if os.name == 'nt' else str(item.resolve())
+                        if k not in seen:
+                            seen.add(k)
+                            found.append((item, 'luts/' if item.parent == luts_folder else 'sorgente'))
+
+        clear_screen()
+        write_box_top()
+        write_box_line("GESTIONE LUT 3D (.cube / .3dl)", align="Center", color=CYAN)
+        write_box_sep()
+
+        cur_path = str(cfg.get('LutPath') or '').strip()
+        cur_ok = bool(cur_path and os.path.isfile(cur_path))
+        if cfg['LutEnabled'] and cur_ok:
+            write_box_line(f"  Stato attuale : ATTIVA - {os.path.basename(cur_path)}", color=YELLOW)
+            write_box_line(f"  Percorso      : {cur_path}", color=GRAY)
+        elif cfg['LutEnabled'] and cur_path:
+            write_box_line(f"  Stato attuale : ATTIVA ma file mancante ({cur_path})", color=RED)
+        elif cur_path:
+            write_box_line(f"  Stato attuale : DISATTIVATA (salvata: {os.path.basename(cur_path)})", color=GRAY)
+        else:
+            write_box_line("  Stato attuale : DISATTIVATA (nessuna LUT selezionata)", color=GRAY)
+        write_box_line(f"  Interpolazione: {cfg['LutInterp']}", color=GRAY)
+        write_box_sep()
+
+        if found:
+            write_box_line("  LUT trovate (luts/ accanto allo script o cartella sorgente):", color=CYAN)
+            for idx, (item, tag) in enumerate(found, 1):
+                write_box_line(f"   [{idx}] {item.name}  ({tag})")
+        else:
+            write_box_line("  Nessun file .cube trovato in:", color=YELLOW)
+            write_box_line(f"    {luts_folder}", color=GRAY)
+            write_box_line("  Scarica la LUT ufficiale DJI (es. Osmo Action 4 D-Log M -> Rec.709)", color=GRAY)
+            write_box_line("  da https://www.dji.com/it/lut e copiala in luts/ oppure usa [B].", color=GRAY)
+
+        write_box_sep()
+        if cur_path:
+            tog_lbl = 'Disattiva LUT (mantieni file)' if cfg['LutEnabled'] else 'Riattiva LUT corrente'
+            write_box_line(f"   [T] {tog_lbl}", color=YELLOW)
+        write_box_line("   [B] Sfoglia o incolla percorso file .cube / .3dl")
+        write_box_line("   [D] Disattiva e azzera LUT", color=GRAY)
+        write_box_line("   [0] Torna indietro", color=CYAN)
+        write_box_bottom()
+
+        ans = read_box_prompt("Scelta").strip()
+        upper = ans.upper()
+        if upper in ('0', 'Q'):
+            save_config()
+            return
+        elif upper == 'T' and cur_path:
+            cfg['LutEnabled'] = not bool(cfg['LutEnabled'])
+            save_config()
+        elif upper == 'D':
+            cfg['LutEnabled'] = False
+            cfg['LutPath'] = ''
+            save_config()
+        elif upper == 'B':
+            print_color("  Incolla il percorso del file .cube oppure premi INVIO per sfogliare:", GRAY)
+            p = read_box_prompt("File LUT")
+            if not p:
+                selected = None
+                init_dir = str(luts_folder) if luts_folder.is_dir() else (cfg['SourceDir'] if cfg['SourceDir'] and os.path.isdir(cfg['SourceDir']) else os.path.expanduser('~'))
+                if shutil.which('zenity'):
+                    try:
+                        cmd = ['zenity', '--file-selection', '--title=Seleziona file LUT 3D (.cube / .3dl)',
+                               '--file-filter=LUT 3D (*.cube *.3dl) | *.cube *.3dl', f"--filename={init_dir}/"]
+                        res = subprocess.run(cmd, capture_output=True, text=True)
+                        if res.returncode == 0 and res.stdout.strip():
+                            selected = res.stdout.strip()
+                    except Exception:
+                        pass
+                elif shutil.which('kdialog'):
+                    try:
+                        cmd = ['kdialog', '--getopenfilename', init_dir, '*.cube *.3dl|LUT 3D']
+                        res = subprocess.run(cmd, capture_output=True, text=True)
+                        if res.returncode == 0 and res.stdout.strip():
+                            selected = res.stdout.strip()
+                    except Exception:
+                        pass
+                if not selected:
+                    try:
+                        import tkinter as tk
+                        from tkinter import filedialog
+                        root = tk.Tk()
+                        root.withdraw()
+                        root.attributes('-topmost', True)
+                        selected = filedialog.askopenfilename(title="Seleziona file LUT 3D", initialdir=init_dir,
+                                                              filetypes=[("LUT 3D", "*.cube *.3dl"), ("Tutti i file", "*.*")])
+                        root.destroy()
+                    except Exception:
+                        pass
+                if selected:
+                    p = selected
+            p = str(p or '').strip().strip('"\'')
+            if p and os.path.isfile(p):
+                cfg['LutPath'] = os.path.abspath(p)
+                cfg['LutEnabled'] = True
+                save_config()
+                print_color(f"  LUT attivata: {os.path.basename(cfg['LutPath'])}", GREEN)
+                time.sleep(0.7)
+            elif p:
+                print_color("  File LUT non trovato.", YELLOW)
+                time.sleep(1.0)
+        else:
+            try:
+                num = int(ans)
+                if 1 <= num <= len(found):
+                    cfg['LutPath'] = str(found[num - 1][0].resolve())
+                    cfg['LutEnabled'] = True
+                    save_config()
+                    print_color(f"  LUT attivata: {found[num - 1][0].name}", GREEN)
+                    time.sleep(0.7)
+            except ValueError:
+                pass
+
 def show_settings_menu():
     while True:
         clear_screen()
@@ -2420,6 +2692,15 @@ def show_settings_menu():
         write_box_line(f"   [7] Soglia VMAF           : {cfg['VmafThreshold']}")
         write_box_line(f"   [8] Precisione VMAF       : 1 frame ogni {cfg['VmafSubsample']}")
         write_box_line(f"   [9] Retry automatico      : {format_on_off(cfg['AutoRetry'])}  (max {cfg['MaxRetries']} tentativi)")
+        if cfg['LutEnabled'] and cfg['LutPath']:
+            lut_sum = f"ON ({os.path.basename(cfg['LutPath'])})"
+        elif cfg['LutEnabled']:
+            lut_sum = "ON (nessun file!)"
+        else:
+            lut_sum = "OFF"
+        write_box_line(f"   [T] LUT 3D (.cube)        : {lut_sum}", color=YELLOW if cfg['LutEnabled'] else RESET)
+        write_box_line(f"   [U] Interpolazione LUT    : {cfg['LutInterp']}  (tetrahedral | trilinear | pyramid | prism)")
+        write_box_line(f"   [V] Qualita' Master LUT   : QSV {cfg['MasterQsvQuality']} | NVENC CQ {cfg['MasterNvencCq']} | x265 CRF {cfg['MasterX265Crf']}")
 
         write_box_line("  FOTO (JPEG)", color=CYAN)
         write_box_line(f"   [G] Qualita' foto (JPEG)  : {cfg['PhotoQuality']}  (90 archivio; piu' basso = piu' piccolo)")
@@ -2478,6 +2759,16 @@ def show_settings_menu():
             cfg['AutoRetry'] = not cfg['AutoRetry']
             if cfg['AutoRetry']:
                 cfg['MaxRetries'] = read_int_range('Tentativi massimi', cfg['MaxRetries'], 1, 5)
+        elif c == 'T':
+            select_lut()
+        elif c == 'U':
+            li = read_default('Interpolazione LUT (tetrahedral/trilinear/pyramid/prism/nearest)', cfg['LutInterp']).lower()
+            if li in ('tetrahedral', 'trilinear', 'pyramid', 'prism', 'nearest'):
+                cfg['LutInterp'] = li
+        elif c == 'V':
+            cfg['MasterQsvQuality'] = read_int_range('Master LUT - Qualita QSV (10-24)', cfg['MasterQsvQuality'], 10, 24)
+            cfg['MasterNvencCq'] = read_int_range('Master LUT - Qualita NVENC CQ (10-24)', cfg['MasterNvencCq'], 10, 24)
+            cfg['MasterX265Crf'] = read_int_range('Master LUT - Qualita x265 CRF (10-24)', cfg['MasterX265Crf'], 10, 24)
         elif c == 'A':
             cfg['Recurse'] = not cfg['Recurse']
         elif c == 'B':
@@ -2587,6 +2878,28 @@ def show_main_menu():
         vmaf_detail = f"Soglia {cfg['VmafThreshold']} • Retry auto {format_on_off(cfg['AutoRetry'])} (1 frame ogni {cfg['VmafSubsample']})" if has_vmaf else "libvmaf NON presente in ffmpeg (verifica video disattivata)"
         write_box_badged_line('VMAF', vmaf_badge, vmaf_col, vmaf_detail)
 
+        # Status badge 4: LUT 3D
+        lut_badge = 'OFF'
+        lut_col = GRAY
+        lut_detail = 'Nessuna LUT attiva (usa [13] per DJI D-Log M -> Rec.709)'
+        if not has_ffmpeg or not has_lut3d:
+            lut_badge = 'NO'
+            lut_col = GRAY
+            lut_detail = 'Filtro lut3d non disponibile in ffmpeg'
+        elif cfg['LutEnabled']:
+            lut_file = str(cfg.get('LutPath') or '').strip()
+            if lut_file and os.path.isfile(lut_file):
+                lut_badge = 'ATTIVA'
+                lut_col = YELLOW
+                lut_detail = f"{os.path.basename(lut_file)} ({cfg['LutInterp']})"
+            else:
+                lut_badge = 'MANCANTE'
+                lut_col = RED
+                lut_detail = f"{os.path.basename(lut_file)} (file non trovato!)" if lut_file else 'Nessun file selezionato (usa [13])'
+        elif str(cfg.get('LutPath') or '').strip():
+            lut_detail = f"Disattivata (salvata: {os.path.basename(cfg['LutPath'])})"
+        write_box_badged_line('LUT', lut_badge, lut_col, lut_detail, detail_color=YELLOW if lut_badge == 'ATTIVA' else GRAY)
+
         # Status badge 4: Foto
         if not magick_exe:
             photo_badge = 'NO'
@@ -2623,11 +2936,13 @@ def show_main_menu():
         write_box_line("   [1] Scegli cartella sorgente (trascina o premi Invio per sfogliare)")
         write_box_line("   [2] Analizza cartella (elenco video, foto e libreria audio)")
 
-        write_box_line("  VIDEO (HEVC + VMAF)", color=CYAN)
+        write_box_line("  VIDEO (HEVC + VMAF + LUT)", color=CYAN)
         write_box_line("   [3] Comprimi VIDEO (solo compressione)")
         write_box_two_col("   [4] Comprimi VIDEO + verifica VMAF + retry auto", "*consigliato  ", right_color=GREEN)
         write_box_line("   [5] Solo verifica VIDEO (output gia' presenti)")
         write_box_line("   [11] Test qualita' su un VIDEO (confronto di piu' valori CQ/CRF)")
+        write_box_line("   [12] Master colorato (applica LUT alta qualita', cartella colored)")
+        write_box_line("   [13] Gestisci LUT 3D .cube (attiva/disattiva o scegli file)", color=YELLOW)
 
         write_box_line("  FOTO (JPEG + SSIM)", color=CYAN)
         write_box_line("   [7] Comprimi FOTO JPEG (+ verifica SSIM e metadati + retry)")
@@ -2654,6 +2969,10 @@ def show_main_menu():
             start_batch('verify')
         elif c == '11':
             show_video_test()
+        elif c == '12':
+            start_batch('master')
+        elif c == '13':
+            select_lut()
         elif c == '6':
             show_settings_menu()
         elif c == '7':

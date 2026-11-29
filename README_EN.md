@@ -137,17 +137,20 @@ Recommended workflow when using the tool on a new camera:
 │ Folder     : [DIR]            C:\Media\Project                               │
 │ Encoder    : [GPU NVENC]      NVIDIA NVENC (CQ 24, preset p7)                │
 │ VMAF       : [OK]             Threshold 96 • Auto-retry YES (1 in 5 frames)  │
+│ LUT        : [OFF]            No active LUT (use [13] for DJI D-Log M)       │
 │ Photo      : [OK]             ImageMagick (Q90, SSIM 0.990, exiftool)        │
 │ Audio      : [OK]             WAV/FLAC -> Opus 160 kb/s • Cover YES          │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │   FOLDER AND ANALYSIS                                                        │
 │    [1] Select source folder (drag-and-drop or press Enter to browse)         │
 │    [2] Analyze folder (scan video, photos, and audio)                        │
-│   VIDEO (HEVC + VMAF)                                                        │
+│   VIDEO (HEVC + VMAF + LUT)                                                  │
 │    [3] Compress VIDEO (compression only)                                     │
 │    [4] Compress VIDEO + verify VMAF + auto-retry                *recommended │
 │    [5] Verify VIDEO only (existing outputs)                                  │
 │    [11] Quality test on a VIDEO (compare multiple CQ/CRF values)             │
+│    [12] Colored master (apply LUT at high quality, colored folder)           │
+│    [13] Manage 3D LUT .cube (toggle ON/OFF or choose file)                   │
 │   PHOTOS (JPEG + SSIM)                                                       │
 │    [7] Compress JPEG PHOTOS (+ verify SSIM & metadata + retry)               │
 │    [8] Verify PHOTOS only (existing outputs)                                 │
@@ -166,7 +169,9 @@ Recommended workflow when using the tool on a new camera:
 | **3** | Compresses videos without VMAF verification. | Faster, but provides no objective quality guarantee. |
 | **4** | Compresses, measures VMAF, and automatically retries sub-threshold files. | Standard mode. Displays a dynamic progress bar. Existing outputs are verified, not re-encoded. |
 | **5** | Measures VMAF on already existing outputs. | Useful to check files produced earlier or with different settings. |
-| **11** | Quality test on a video clip or snippet across multiple CQ/CRF values. | Compares size, savings %, bitrate, and VMAF in a benchmark table without writing to `out`. |
+| **11** | Quality test on a video clip or snippet across multiple CQ/CRF values. | Compares size, savings %, bitrate, and VMAF in a benchmark table without writing to `out`. If a 3D LUT is active, it applies the LUT to both output and VMAF reference. |
+| **12** | **Colored Master** (high-quality LUT export). | Exports color-graded clips to `<source>\colored` (`MasterQsvQuality` / `MasterNvencCq` / `MasterX265Crf`, default `16`/`16`/`14`), never discarding outputs larger than the Log source. |
+| **13** | Manage **3D LUTs** (`.cube` / `.3dl`). | Scans `luts\` beside the script and the source folder, lets you pick a `.cube` (e.g. DJI D-Log M → Rec.709), and toggles LUT processing globally. |
 | **6** | Settings menu. | See [Section 5](#5-settings-and-configuration-file). |
 | **7** | Compresses JPEG photos, then runs SSIM + metadata checks + retry. | Automatically skips photos already compressed below or equal to target quality. |
 | **8** | Verifies SSIM and metadata on existing photo outputs. | Useful to check existing compressed photos. |
@@ -193,6 +198,9 @@ Before every batch, the script displays a summary (file count, encoder, quality 
 | `7` | VMAF Threshold | 96 | 80–99 | Below this score, the video is re-encoded |
 | `8` | VMAF Subsampling | 5 | 1–30 | Analyzes 1 in every N frames (1 = all frames, very slow) |
 | `9` | Auto-Retry | YES (max 2) | 1–5 attempts | Retries sub-threshold files with higher quality |
+| `T` | 3D LUT (`.cube`) | OFF | ON / OFF | Opens the LUT manager (`[13]`) to toggle or pick a `.cube`/`.3dl` file |
+| `U` | LUT Interpolation | `tetrahedral` | tetrahedral / trilinear / pyramid / prism / nearest | `tetrahedral` is recommended for 10-bit grading without gradient banding |
+| `V` | Master LUT Quality | QSV 16 / NVENC 16 / x265 14 | 10–24 | Quality used by `[12] Colored Master` in `colored\` |
 | `G` | Photo Quality (JPEG) | 90 | 50–98 | Starting quality for `magick -quality` |
 | `H` | Photo SSIM Threshold | 0.990 | 0.95–0.9999 | Below this, the photo is re-encoded at higher Q |
 | `I` | Progressive JPEG | YES | YES/NO | Slightly smaller files; streamable in web browsers |
@@ -251,6 +259,12 @@ Created alongside the script and updated whenever settings change. Can also be e
   "PhotoVerify": true,
   "PhotoExtensions": [".jpg", ".jpeg"],
   "Extensions": [".mp4", ".mov"],
+  "LutEnabled": false,
+  "LutPath": "",
+  "LutInterp": "tetrahedral",
+  "MasterNvencCq": 16,
+  "MasterQsvQuality": 16,
+  "MasterX265Crf": 14,
   "OpusBitrate": 160,
   "OpusCover": true,
   "OpusExtensions": [".wav", ".flac"],
@@ -341,6 +355,17 @@ VMAF and SSIM are **averages** across frames and pixels; they may miss localized
 
 If you need gyroscope telemetry for Gyroflow or Sony per-frame camera data, **keep the original clip**.
 
+#### D-Log / D-Log M Color Recovery with 3D LUTs (`.cube`)
+
+DJI cameras (e.g. **Osmo Action 4**, Osmo Pocket 3, Air 3, Mavic 3) shooting in **D-Log M 10-bit** capture a flat logarithmic curve that preserves highlights (snow, sky, bright sun), but looks desaturated before grading.
+
+1. **Get the official LUT:** download the `.cube` LUT for your camera from [https://www.dji.com/it/lut](https://www.dji.com/it/lut) (for Osmo Action 4: *D-Log M to Rec.709*) and place it in the **`luts/`** folder next to `squeeze.ps1`/`squeeze.py` (or pick it via `[13]`).
+2. **Toggle globally:** use **`[13] Manage 3D LUT .cube`** in the main menu (or `[T]` in Settings). When enabled, a yellow **`LUT : [ATTIVA]`** badge is shown in the main menu so you will not leave it on accidentally for standard Rec.709 footage.
+3. **Two workflows:**
+   - **Grade + Compress in one pass (`[3]` / `[4]`):** applies the LUT during compression to `out/` in a single encode, with VMAF comparing the graded output against the source passed through the same LUT.
+   - **High-quality Colored Master (`[12]`):** exports near-transparent graded masters into `colored/` (`MasterQsvQuality 16` / `MasterNvencCq 16` / `MasterX265Crf 14`), never discarding files larger than the flat Log original.
+4. **10-bit & Intel Quick Sync pipeline:** Squeeze converts decoded frames to `gbrp10le` (`scale=in_color_matrix=bt709:in_range=tv:flags=accurate_rnd+full_chroma_int`), runs `lut3d` with **`tetrahedral`** interpolation, outputs `p010le` to `hevc_qsv` (`-preset veryslow -look_ahead 1`), and tags output VUI as `bt709`/`tv`.
+
 ### 7.2 Photos
 
 | Element | Status |
@@ -381,9 +406,10 @@ Option `[10]` converts **WAV** and **FLAC** files to **Opus** (Ogg container, `l
 
 ### 8.1 Destination Folders
 
-- Output folder: `<source>\out` (configurable via `B`); **audio** always goes to `<source>\opus`.
+- Output folder: `<source>\out` (configurable via `B`); **Colored Master (`[12]`)** goes to `<source>\colored` (or `<OutDir>\colored`); **audio** goes to `<source>\opus`.
+- Place `.cube`/`.3dl` files in `<script_dir>\luts` for automatic discovery in `[13]`.
 - With **subfolders** enabled, directory hierarchies are replicated in `out` and `opus`.
-- Already processed files in target folders are **skipped** (unless `Overwrite` is enabled).
+- Already processed files in target folders (`out`, `colored`, `opus`, etc.) are **skipped** (unless `Overwrite` is enabled).
 - File names and extensions are preserved (for audio, extensions become `.opus`).
 
 ### 8.2 CSV Logs
