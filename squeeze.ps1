@@ -89,6 +89,9 @@ $script:Cfg = [ordered]@{
     OpusExtensions      = $script:DefaultAudioExts
     OpusCoverNames      = $script:DefaultCoverNames
     OpusCoverExts       = @('.jpg', '.jpeg', '.png')
+    RenameHead          = ''            # prefisso (head) per rinomina massiva [14], supporta {data}, {YYYY-MM-DD}, ecc.
+    RenameTail          = ''            # suffisso (tail) prima dell'estensione per rinomina massiva [14]
+    RenameDayCutoffHour = 0             # ora cambio giorno (0 = mezzanotte; es. 4 -> 00:00..03:59 contano nel giorno precedente)
 }
 
 function Import-Config {
@@ -116,6 +119,16 @@ function Import-Config {
     $script:Cfg.MasterVerify = [bool]$script:Cfg.MasterVerify
     if ($script:Cfg.LutInterp -notin @('tetrahedral', 'trilinear', 'pyramid', 'prism', 'nearest')) {
         $script:Cfg.LutInterp = 'tetrahedral'
+    }
+    $script:Cfg.RenameHead = if ($null -ne $script:Cfg.RenameHead) { "$($script:Cfg.RenameHead)" } else { '' }
+    $script:Cfg.RenameTail = if ($null -ne $script:Cfg.RenameTail) { "$($script:Cfg.RenameTail)" } else { '' }
+    $cutH = 0
+    if ([int]::TryParse("$($script:Cfg.RenameDayCutoffHour)", [ref]$cutH)) {
+        if ($cutH -lt 0) { $cutH = 0 }
+        if ($cutH -gt 12) { $cutH = 12 }
+        $script:Cfg.RenameDayCutoffHour = $cutH
+    } else {
+        $script:Cfg.RenameDayCutoffHour = 0
     }
 
     # Migrazione automatica delle estensioni/cover audio dal vecchio default WAV/FLAC a tutti i formati musNav
@@ -3012,6 +3025,713 @@ function Select-Lut {
     }
 }
 
+# ----------------------------------------------------------------------------
+#  RINOMINA MASSIVA ([14])
+# ----------------------------------------------------------------------------
+$script:ItalianMonths = @('', 'gen', 'feb', 'mar', 'apr', 'mag', 'giu', 'lug', 'ago', 'set', 'ott', 'nov', 'dic')
+$script:RenameUndoFileName = '.squeeze_rename_undo.json'
+
+function Get-RenameExcludeDirs {
+    return @(
+        (Get-OutDir),
+        (Get-MasterOutDir),
+        (Join-Path $script:Cfg.SourceDir 'colored'),
+        (Get-OpusDir),
+        (Join-Path $script:Cfg.SourceDir 'opus'),
+        (Join-Path $script:Cfg.SourceDir 'm4a'),
+        (Join-Path $script:Cfg.SourceDir 'aac'),
+        (Join-Path $script:Cfg.SourceDir 'mp3'),
+        (Join-Path $script:Cfg.SourceDir 'out')
+    )
+}
+
+function Get-RenameTargetFiles([string]$Scope = 'video') {
+    $p = @{ LiteralPath = $script:Cfg.SourceDir; File = $true; ErrorAction = 'SilentlyContinue' }
+    if ($script:Cfg.Recurse) { $p.Recurse = $true }
+
+    $excl = Get-RenameExcludeDirs
+    $videoExts = @($script:Cfg.Extensions | ForEach-Object { "$_".ToLower() })
+    $photoExts = @($script:Cfg.PhotoExtensions | ForEach-Object { "$_".ToLower() })
+    $audioExts = @($script:Cfg.OpusExtensions | ForEach-Object { "$_".ToLower() })
+    $sideExts  = @($script:Cfg.SidecarExts | ForEach-Object { "$_".ToLower() })
+
+    $allFiles = @(Get-ChildItem @p | Where-Object {
+        $f = $_
+        foreach ($e in $excl) { if (Test-UnderDir $f.FullName $e) { return $false } }
+        if ($f.Name -ieq $script:RenameUndoFileName) { return $false }
+        if ($f.Name -like 'squeeze_log_*.csv') { return $false }
+        if ($f.Extension -ieq '.part') { return $false }
+        return $true
+    } | Sort-Object FullName)
+
+    if ($Scope -eq 'all') {
+        $mediaExts = @($videoExts + $photoExts + $audioExts | Select-Object -Unique)
+        $mediaByDir = @{}
+        foreach ($f in $allFiles) {
+            if ($mediaExts -contains $f.Extension.ToLower()) {
+                $dKey = $f.DirectoryName.ToLowerInvariant()
+                if (-not $mediaByDir.ContainsKey($dKey)) { $mediaByDir[$dKey] = @() }
+                $mediaByDir[$dKey] += $f.BaseName
+            }
+        }
+        $filtered = @()
+        foreach ($f in $allFiles) {
+            $ext = $f.Extension.ToLower()
+            if ($sideExts -contains $ext) {
+                $dKey = $f.DirectoryName.ToLowerInvariant()
+                $isPaired = $false
+                if ($mediaByDir.ContainsKey($dKey)) {
+                    foreach ($mb in $mediaByDir[$dKey]) {
+                        if ($f.BaseName.StartsWith($mb, [StringComparison]::OrdinalIgnoreCase)) {
+                            $isPaired = $true
+                            break
+                        }
+                    }
+                }
+                if ($isPaired) { continue }
+            }
+            $filtered += $f
+        }
+        return @($filtered)
+    }
+
+    $exts = switch ($Scope) {
+        'photo' { $photoExts }
+        'media' { @($videoExts + $photoExts | Select-Object -Unique) }
+        'audio' { $audioExts }
+        default { $videoExts }
+    }
+
+    return @($allFiles | Where-Object { $exts -contains $_.Extension.ToLower() })
+}
+
+function Get-DateFromFileName([string]$BaseName) {
+    $patterns = @(
+        @{ Rx = '(?:^|[^0-9])(?:DJI|VID|IMG|PXL|MVIMG)[_-]?(\d{4})(\d{2})(\d{2})[_-]?(\d{2})(\d{2})(\d{2})(?:[^0-9]|$)'; HasTime = $true },
+        @{ Rx = '(?:^|[^0-9])(\d{4})(\d{2})(\d{2})[_-](\d{2})(\d{2})(\d{2})(?:[^0-9]|$)'; HasTime = $true },
+        @{ Rx = '(?:^|[^0-9])(\d{4})-(\d{2})-(\d{2})[T _-](\d{2})[:-](\d{2})[:-](\d{2})(?:[^0-9]|$)'; HasTime = $true },
+        @{ Rx = '(?:^|[^0-9])(\d{4})-(\d{2})-(\d{2})(?:[^0-9]|$)'; HasTime = $false }
+    )
+    foreach ($pat in $patterns) {
+        $m = [regex]::Match($BaseName, $pat.Rx, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        if ($m.Success) {
+            try {
+                $yr = [int]$m.Groups[1].Value
+                $mo = [int]$m.Groups[2].Value
+                $dy = [int]$m.Groups[3].Value
+                if ($yr -lt 1990 -or $yr -gt 2099 -or $mo -lt 1 -or $mo -gt 12 -or $dy -lt 1 -or $dy -gt 31) { continue }
+                if ($pat.HasTime) {
+                    $hr = [int]$m.Groups[4].Value
+                    $mn = [int]$m.Groups[5].Value
+                    $sc = [int]$m.Groups[6].Value
+                    if ($hr -gt 23 -or $mn -gt 59 -or $sc -gt 59) { continue }
+                    $dt = New-Object datetime($yr, $mo, $dy, $hr, $mn, $sc)
+                    return [PSCustomObject]@{ Date = $dt; HasTime = $true }
+                } else {
+                    $dt = New-Object datetime($yr, $mo, $dy, 12, 0, 0)
+                    return [PSCustomObject]@{ Date = $dt; HasTime = $false }
+                }
+            } catch { }
+        }
+    }
+    return $null
+}
+
+function Get-FileMediaDate([IO.FileInfo]$File) {
+    $fromName = Get-DateFromFileName $File.BaseName
+    if ($null -ne $fromName) {
+        return [PSCustomObject]@{ Date = $fromName.Date; Source = 'nome'; HasTime = $fromName.HasTime }
+    }
+
+    $ext = $File.Extension.ToLower()
+    $videoExts = @($script:Cfg.Extensions | ForEach-Object { "$_".ToLower() })
+    $photoExts = @($script:Cfg.PhotoExtensions | ForEach-Object { "$_".ToLower() })
+
+    if (($videoExts -contains $ext) -and $script:HasFfmpeg) {
+        try {
+            $jsonRaw = & ffprobe -v quiet -print_format json -show_entries 'format_tags=creation_time:stream_tags=creation_time' -- $File.FullName 2>$null | Out-String
+            if (-not [string]::IsNullOrWhiteSpace($jsonRaw)) {
+                $obj = $jsonRaw | ConvertFrom-Json
+                $ct = $null
+                if ($obj.format -and $obj.format.tags -and $obj.format.tags.creation_time) {
+                    $ct = "$($obj.format.tags.creation_time)".Trim()
+                }
+                if (-not $ct -and $obj.streams) {
+                    foreach ($st in $obj.streams) {
+                        if ($st.tags -and $st.tags.creation_time) {
+                            $ct = "$($st.tags.creation_time)".Trim()
+                            break
+                        }
+                    }
+                }
+                if ($ct) {
+                    $dto = [datetimeoffset]::MinValue
+                    if ([datetimeoffset]::TryParse($ct, $script:Inv, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$dto)) {
+                        return [PSCustomObject]@{ Date = $dto.LocalDateTime; Source = 'meta'; HasTime = $true }
+                    }
+                }
+            }
+        } catch { }
+    } elseif ($photoExts -contains $ext) {
+        if ($script:ExifTool) {
+            try {
+                $lines = & $script:ExifTool -s3 -d '%Y-%m-%d %H:%M:%S' -DateTimeOriginal -CreateDate -- $File.FullName 2>$null
+                foreach ($ln in @($lines)) {
+                    $s = "$ln".Trim()
+                    if ($s) {
+                        $dt = [datetime]::MinValue
+                        if ([datetime]::TryParseExact($s, 'yyyy-MM-dd HH:mm:ss', $script:Inv, [Globalization.DateTimeStyles]::None, [ref]$dt)) {
+                            return [PSCustomObject]@{ Date = $dt; Source = 'meta'; HasTime = $true }
+                        }
+                    }
+                }
+            } catch { }
+        } elseif ($script:MagickExe) {
+            try {
+                $raw = (& $script:MagickExe identify -format '%[EXIF:DateTimeOriginal]' -- $File.FullName 2>$null | Out-String).Trim()
+                if ($raw) {
+                    $dt = [datetime]::MinValue
+                    if ([datetime]::TryParseExact($raw, 'yyyy:MM:dd HH:mm:ss', $script:Inv, [Globalization.DateTimeStyles]::None, [ref]$dt)) {
+                        return [PSCustomObject]@{ Date = $dt; Source = 'meta'; HasTime = $true }
+                    }
+                }
+            } catch { }
+        }
+    }
+
+    return [PSCustomObject]@{ Date = $File.LastWriteTime; Source = 'file'; HasTime = $true }
+}
+
+function Remove-InvalidFileNameChars([string]$Text) {
+    if ([string]::IsNullOrEmpty($Text)) {
+        return [PSCustomObject]@{ Value = ''; Sanitized = $false }
+    }
+    $clean = [regex]::Replace($Text, '[\\/:*?"<>|]', '-')
+    return [PSCustomObject]@{ Value = $clean; Sanitized = ($clean -ne $Text) }
+}
+
+function Expand-RenameTemplate([string]$Template, [datetime]$Date, [int]$Index) {
+    if ([string]::IsNullOrEmpty($Template)) { return '' }
+    $mese = $script:ItalianMonths[$Date.Month]
+    $rx = '\{(?:YYYY-MM-DD|DD-MM-YYYY|YYYYMMDD|data0|data|YYYY|MM|DD|D|mese|HH-mm|HHmmss|nnn|nn|n)\}'
+    $res = [regex]::Replace($Template, $rx, {
+        param($m)
+        switch ($m.Value) {
+            '{YYYY-MM-DD}' { return $Date.ToString('yyyy-MM-dd', $script:Inv) }
+            '{DD-MM-YYYY}' { return $Date.ToString('dd-MM-yyyy', $script:Inv) }
+            '{YYYYMMDD}'   { return $Date.ToString('yyyyMMdd', $script:Inv) }
+            '{data0}'      { return ("{0} {1} {2}" -f $Date.ToString('dd', $script:Inv), $mese, $Date.Year) }
+            '{data}'       { return ("{0} {1} {2}" -f $Date.Day, $mese, $Date.Year) }
+            '{YYYY}'       { return $Date.ToString('yyyy', $script:Inv) }
+            '{MM}'         { return $Date.ToString('MM', $script:Inv) }
+            '{DD}'         { return $Date.ToString('dd', $script:Inv) }
+            '{D}'          { return ("{0}" -f $Date.Day) }
+            '{mese}'       { return $mese }
+            '{HH-mm}'      { return $Date.ToString('HH-mm', $script:Inv) }
+            '{HHmmss}'     { return $Date.ToString('HHmmss', $script:Inv) }
+            '{nnn}'        { return $Index.ToString('000', $script:Inv) }
+            '{nn}'         { return $Index.ToString('00', $script:Inv) }
+            '{n}'          { return $Index.ToString($script:Inv) }
+            default        { return $m.Value }
+        }
+    })
+    return $res
+}
+
+function Get-PairedSidecars([IO.FileInfo]$File, [hashtable]$PrimarySet) {
+    $sideExts = @($script:Cfg.SidecarExts | ForEach-Object { "$_".ToLower() })
+    $res = @()
+    $siblings = Get-ChildItem -LiteralPath $File.DirectoryName -File -ErrorAction SilentlyContinue
+    foreach ($s in $siblings) {
+        if ($PrimarySet.ContainsKey($s.FullName.ToLowerInvariant())) { continue }
+        if (-not ($sideExts -contains $s.Extension.ToLower())) { continue }
+        if ($s.BaseName.StartsWith($File.BaseName, [StringComparison]::OrdinalIgnoreCase)) {
+            $suffix = $s.BaseName.Substring($File.BaseName.Length)
+            $res += [PSCustomObject]@{ File = $s; Suffix = $suffix }
+        }
+    }
+    return @($res)
+}
+
+function Build-RenamePlan($Files, [string]$Head, [string]$Tail, [int]$CutoffHour) {
+    $primarySet = @{}
+    foreach ($f in $Files) { $primarySet[$f.FullName.ToLowerInvariant()] = $true }
+
+    $plannedTargets = @{}
+    $rows = @()
+    $dayCounts = [ordered]@{}
+    $srcCounts = @{ nome = 0; meta = 0; file = 0 }
+    $okCount = 0
+    $alreadyCount = 0
+    $unchangedCount = 0
+    $conflictCount = 0
+    $sidecarCount = 0
+    $anySanitized = $false
+
+    $idx = 0
+    foreach ($f in $Files) {
+        $idx++
+        $dInfo = Get-FileMediaDate $f
+        $effDate = $dInfo.Date
+        if ($CutoffHour -gt 0 -and $dInfo.HasTime -and $effDate.Hour -lt $CutoffHour) {
+            $effDate = $effDate.AddDays(-1)
+        }
+        $srcCounts[$dInfo.Source] = [int]$srcCounts[$dInfo.Source] + 1
+
+        $dayKey = $effDate.ToString('yyyy-MM-dd', $script:Inv)
+        $dayLabel = "{0} {1} {2}" -f $effDate.Day, $script:ItalianMonths[$effDate.Month], $effDate.Year
+        if (-not $dayCounts.Contains($dayKey)) {
+            $dayCounts[$dayKey] = [PSCustomObject]@{ Label = $dayLabel; Count = 0 }
+        }
+        $dayCounts[$dayKey].Count++
+
+        $rawHead = Expand-RenameTemplate $Head $effDate $idx
+        $rawTail = Expand-RenameTemplate $Tail $effDate $idx
+        $sanH = Remove-InvalidFileNameChars $rawHead
+        $sanT = Remove-InvalidFileNameChars $rawTail
+        if ($sanH.Sanitized -or $sanT.Sanitized) { $anySanitized = $true }
+        $expHead = $sanH.Value
+        $expTail = $sanT.Value
+
+        $alreadyH = ($expHead -ne '') -and $f.BaseName.StartsWith($expHead, [StringComparison]::OrdinalIgnoreCase)
+        $alreadyT = ($expTail -ne '') -and $f.BaseName.EndsWith($expTail, [StringComparison]::OrdinalIgnoreCase)
+
+        $status = 'OK'
+        $newBase = $f.BaseName
+        $newName = $f.Name
+        $newFull = $f.FullName
+        $paired = @()
+
+        if ($expHead -eq '' -and $expTail -eq '') {
+            $status = 'INVARIATO'
+            $unchangedCount++
+        } elseif (($expHead -eq '' -or $alreadyH) -and ($expTail -eq '' -or $alreadyT)) {
+            $status = 'GIA RINOMINATO'
+            $alreadyCount++
+        } else {
+            $newBase = $expHead + $f.BaseName + $expTail
+            $newName = $newBase + $f.Extension
+            $newFull = Join-Path $f.DirectoryName $newName
+            $newKey = $newFull.ToLowerInvariant()
+            $oldKey = $f.FullName.ToLowerInvariant()
+
+            $existsOther = ($newKey -ne $oldKey) -and (Test-Path -LiteralPath $newFull)
+            if ($existsOther -or $plannedTargets.ContainsKey($newKey)) {
+                $status = 'CONFLITTO'
+                $conflictCount++
+            } else {
+                $plannedTargets[$newKey] = $true
+                $okCount++
+                $sideList = Get-PairedSidecars $f $primarySet
+                foreach ($sc in $sideList) {
+                    $scNewName = $newBase + $sc.Suffix + $sc.File.Extension
+                    $scNewFull = Join-Path $sc.File.DirectoryName $scNewName
+                    $scNewKey = $scNewFull.ToLowerInvariant()
+                    $scOldKey = $sc.File.FullName.ToLowerInvariant()
+                    $scExists = ($scNewKey -ne $scOldKey) -and (Test-Path -LiteralPath $scNewFull)
+                    if (-not $scExists -and -not $plannedTargets.ContainsKey($scNewKey)) {
+                        $plannedTargets[$scNewKey] = $true
+                        $paired += [PSCustomObject]@{
+                            OldFull = $sc.File.FullName
+                            OldName = $sc.File.Name
+                            NewFull = $scNewFull
+                            NewName = $scNewName
+                        }
+                        $sidecarCount++
+                    }
+                }
+            }
+        }
+
+        $rows += [PSCustomObject]@{
+            File       = $f
+            OldFull    = $f.FullName
+            OldName    = $f.Name
+            NewFull    = $newFull
+            NewName    = $newName
+            Status     = $status
+            DateSource = $dInfo.Source
+            EffDate    = $effDate
+            DayLabel   = $dayLabel
+            Sidecars   = @($paired)
+        }
+    }
+
+    return [PSCustomObject]@{
+        Rows           = @($rows)
+        DayCounts      = $dayCounts
+        DateSources    = $srcCounts
+        OkCount        = $okCount
+        AlreadyCount   = $alreadyCount
+        UnchangedCount = $unchangedCount
+        ConflictCount  = $conflictCount
+        SidecarCount   = $sidecarCount
+        AnySanitized   = $anySanitized
+    }
+}
+
+function Get-RenameUndoPath {
+    return (Join-Path $script:Cfg.SourceDir $script:RenameUndoFileName)
+}
+
+function Read-RenameUndoBatches {
+    $uPath = Get-RenameUndoPath
+    if (-not (Test-Path -LiteralPath $uPath -PathType Leaf)) { return @() }
+    try {
+        $raw = Get-Content -LiteralPath $uPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($null -eq $raw) { return @() }
+        return @($raw | Where-Object { $_ -and $_.Items })
+    } catch {
+        return @()
+    }
+}
+
+function Write-RenameUndoBatches($Batches) {
+    $uPath = Get-RenameUndoPath
+    $arr = @($Batches)
+    if ($arr.Count -eq 0) {
+        if (Test-Path -LiteralPath $uPath) {
+            Remove-Item -LiteralPath $uPath -Force -ErrorAction SilentlyContinue
+        }
+        return
+    }
+    try {
+        ConvertTo-Json -InputObject $arr -Depth 5 | Set-Content -LiteralPath $uPath -Encoding UTF8
+    } catch { }
+}
+
+function Invoke-SafeRename([string]$SrcFull, [string]$DstFull) {
+    $dstName = [IO.Path]::GetFileName($DstFull)
+    if ($SrcFull.Equals($DstFull, [StringComparison]::OrdinalIgnoreCase)) {
+        if ($SrcFull.Equals($DstFull, [StringComparison]::Ordinal)) { return $true }
+        $tmpName = "__sqtmp_" + [Guid]::NewGuid().ToString('N').Substring(0, 8) + "_" + $dstName
+        $tmpFull = Join-Path ([IO.Path]::GetDirectoryName($SrcFull)) $tmpName
+        Rename-Item -LiteralPath $SrcFull -NewName $tmpName -ErrorAction Stop
+        Rename-Item -LiteralPath $tmpFull -NewName $dstName -ErrorAction Stop
+        return $true
+    }
+    if (Test-Path -LiteralPath $DstFull) { return $false }
+    Rename-Item -LiteralPath $SrcFull -NewName $dstName -ErrorAction Stop
+    return $true
+}
+
+function Get-RelativePathFromRoot([string]$RootDir, [string]$FullPath) {
+    $r = $RootDir.TrimEnd('\', '/')
+    if ($FullPath.StartsWith($r + '\', [StringComparison]::OrdinalIgnoreCase) -or $FullPath.StartsWith($r + '/', [StringComparison]::OrdinalIgnoreCase)) {
+        return $FullPath.Substring($r.Length + 1).Replace('\', '/')
+    }
+    return [IO.Path]::GetFileName($FullPath)
+}
+
+function Invoke-RenameUndo {
+    $batches = @(Read-RenameUndoBatches)
+    if ($batches.Count -eq 0) {
+        Write-Host "`n  Nessuna rinomina precedente da annullare in questa cartella." -ForegroundColor Yellow
+        Wait-Enter
+        return
+    }
+
+    $last = $batches[$batches.Count - 1]
+    $items = @($last.Items)
+    Clear-Host
+    Write-BoxTop
+    Write-BoxLine -Text "A N N U L L A   U L T I M A   R I N O M I N A" -Align Center -Color Yellow
+    Write-BoxSep
+    Write-BoxLine -Text ("  Lotto del   : {0}" -f $last.Timestamp) -Color White
+    Write-BoxLine -Text ("  Head / Tail : '{0}' / '{1}'" -f $last.Head, $last.Tail) -Color Gray
+    Write-BoxLine -Text ("  File        : {0} elementi (inclusi eventuali sidecar)" -f $items.Count) -Color White
+    Write-BoxSep
+
+    $ready = @()
+    $missing = 0
+    $conflicts = 0
+    foreach ($it in $items) {
+        $curFull = Join-Path $script:Cfg.SourceDir ($it.NewRel.Replace('/', '\'))
+        $origFull = Join-Path $script:Cfg.SourceDir ($it.OldRel.Replace('/', '\'))
+        if (-not (Test-Path -LiteralPath $curFull -PathType Leaf)) {
+            $missing++
+        } elseif ((-not $curFull.Equals($origFull, [StringComparison]::OrdinalIgnoreCase)) -and (Test-Path -LiteralPath $origFull)) {
+            $conflicts++
+        } else {
+            $ready += [PSCustomObject]@{ CurFull = $curFull; OrigFull = $origFull; NewRel = $it.NewRel; OldRel = $it.OldRel }
+        }
+    }
+
+    $shown = 0
+    foreach ($r in $ready) {
+        if ($shown -ge 15) {
+            Write-BoxLine -Text ("  ... e altri {0} file" -f ($ready.Count - $shown)) -Color DarkGray
+            break
+        }
+        Write-BoxLine -Text ("  {0}" -f $r.NewRel) -Color Gray
+        Write-BoxLine -Text ("    -> {0}" -f $r.OldRel) -Color Green
+        $shown++
+    }
+    if ($missing -gt 0) { Write-BoxLine -Text ("  Mancanti (gia' spostati/rinominati): {0}" -f $missing) -Color Yellow }
+    if ($conflicts -gt 0) { Write-BoxLine -Text ("  Conflitti (destinazione occupata)   : {0}" -f $conflicts) -Color Red }
+    Write-BoxBottom
+
+    if ($ready.Count -eq 0) {
+        Write-Host "`n  Nessun file ripristinabile." -ForegroundColor Yellow
+        Wait-Enter
+        return
+    }
+
+    $ans = (Read-BoxPrompt "Ripristinare $($ready.Count) file ai nomi originali? (s/n)").ToLowerInvariant()
+    if ($ans -notin @('s', 'si', 'y', 'yes')) { return }
+
+    $restored = 0
+    $failed = 0
+    for ($i = $ready.Count - 1; $i -ge 0; $i--) {
+        $r = $ready[$i]
+        try {
+            if (Invoke-SafeRename $r.CurFull $r.OrigFull) { $restored++ } else { $failed++ }
+        } catch {
+            $failed++
+        }
+    }
+
+    if ($failed -eq 0 -and $missing -eq 0 -and $conflicts -eq 0) {
+        $remaining = if ($batches.Count -gt 1) { @($batches[0..($batches.Count - 2)]) } else { @() }
+        Write-RenameUndoBatches $remaining
+    }
+
+    Write-Host ("`n  Ripristinati: {0}  |  Errori: {1}" -f $restored, $failed) -ForegroundColor $(if ($failed -gt 0) { 'Yellow' } else { 'Green' })
+    Wait-Enter
+}
+
+function Show-BulkRename {
+    if ([string]::IsNullOrWhiteSpace($script:Cfg.SourceDir) -or -not (Test-Path -LiteralPath $script:Cfg.SourceDir -PathType Container)) {
+        Write-Host "`n  Seleziona prima una cartella sorgente con [1]." -ForegroundColor Yellow
+        Wait-Enter
+        return
+    }
+
+    $undoBatches = @(Read-RenameUndoBatches)
+    Clear-Host
+    Write-BoxTop
+    Write-BoxLine -Text "R I N O M I N A   F I L E   I N   M A S S A" -Align Center -Color Cyan
+    Write-BoxSep
+    Write-BoxLine -Text ("  Cartella : {0}" -f $script:Cfg.SourceDir) -Color White
+    Write-BoxLine -Text ("  Sottocartelle : {0}" -f (Format-OnOff ([bool]$script:Cfg.Recurse))) -Color Gray
+    Write-BoxSep
+    Write-BoxLine -Text "  Seleziona i file da rinominare (i sidecar .SRT/.XML/.XMP seguono automaticamente):" -Color DarkCyan
+    Write-BoxLine -Text "   [1] Solo VIDEO  (default)" -Color White
+    Write-BoxLine -Text "   [2] Solo FOTO" -Color White
+    Write-BoxLine -Text "   [3] VIDEO + FOTO" -Color White
+    Write-BoxLine -Text "   [4] Solo AUDIO" -Color White
+    Write-BoxLine -Text "   [5] Tutti i file nella cartella" -Color White
+    if ($undoBatches.Count -gt 0) {
+        $lastTs = $undoBatches[$undoBatches.Count - 1].Timestamp
+        Write-BoxLine -Text ("   [U] Annulla ultima rinomina  (lotto del {0})" -f $lastTs) -Color Yellow
+    }
+    Write-BoxLine -Text "   [0] Torna al menu" -Color Gray
+    Write-BoxBottom
+
+    $scChoice = (Read-BoxPrompt "Scelta [1]").ToUpperInvariant()
+    if ($scChoice -eq '0') { return }
+    if ($scChoice -eq 'U' -and $undoBatches.Count -gt 0) {
+        Invoke-RenameUndo
+        return
+    }
+
+    $scope = switch ($scChoice) {
+        '2' { 'photo' }
+        '3' { 'media' }
+        '4' { 'audio' }
+        '5' { 'all' }
+        default { 'video' }
+    }
+    $scopeLabel = switch ($scope) {
+        'photo' { 'Foto' }
+        'media' { 'Video + Foto' }
+        'audio' { 'Audio' }
+        'all'   { 'Tutti i file' }
+        default { 'Video' }
+    }
+
+    $files = @(Get-RenameTargetFiles $scope)
+    if ($files.Count -eq 0) {
+        Write-Host "`n  Nessun file trovato per lo scope '$scopeLabel'." -ForegroundColor Yellow
+        Wait-Enter
+        return
+    }
+
+    $head = "$($script:Cfg.RenameHead)"
+    $tail = "$($script:Cfg.RenameTail)"
+    $cutoff = [int]$script:Cfg.RenameDayCutoffHour
+    $editInputs = $true
+    $showAll = $false
+
+    while ($true) {
+        if ($editInputs) {
+            Clear-Host
+            Write-BoxTop
+            Write-BoxLine -Text "R I N O M I N A   M A S S I V A   -   T E M P L A T E" -Align Center -Color Cyan
+            Write-BoxSep
+            Write-BoxLine -Text ("  File trovati ({0}): {1}" -f $scopeLabel, $files.Count) -Color White
+            Write-BoxSep
+            Write-BoxLine -Text "  Segnaposto dinamici (data rilevata da nome -> EXIF/ffprobe -> file):" -Color DarkCyan
+            Write-BoxLine -Text "   {data} -> 8 ago 2026    {data0} -> 08 ago 2026    {mese} -> ago" -Color White
+            Write-BoxLine -Text "   {YYYY-MM-DD} -> 2026-08-08   {DD-MM-YYYY} -> 08-08-2026   {YYYYMMDD}" -Color White
+            Write-BoxLine -Text "   {YYYY} {MM} {DD} {D}    {HH-mm} {HHmmss}    {n} {nn} {nnn}" -Color White
+            Write-BoxSep
+            Write-BoxLine -Text "  Esempio SD vacanza (le graffe extra restano letterali):" -Color DarkCyan
+            Write-BoxLine -Text "   Head: Croatia {{data}} -   =>  Croatia {8 ago 2026} - DJI_20260808...MP4" -Color Green
+            Write-BoxLine -Text "  Invio = mantieni valore tra [..]  |  '-' = svuota" -Color Gray
+            Write-BoxBottom
+
+            $inHead = Read-Host "`n  Head (prefisso) ['$head']"
+            if ($inHead -eq '-') { $head = '' }
+            elseif (-not [string]::IsNullOrEmpty($inHead)) { $head = $inHead }
+
+            $inTail = Read-Host "  Tail (suffisso prima dell'estensione) ['$tail']"
+            if ($inTail -eq '-') { $tail = '' }
+            elseif (-not [string]::IsNullOrEmpty($inTail)) { $tail = $inTail }
+
+            if ([string]::IsNullOrEmpty($head) -and [string]::IsNullOrEmpty($tail)) {
+                Write-Host "`n  Sia Head sia Tail sono vuoti: nessuna rinomina impostata." -ForegroundColor Yellow
+                Wait-Enter
+                return
+            }
+            $editInputs = $false
+        }
+
+        Write-Host "`n  Analisi date e costruzione anteprima..." -ForegroundColor DarkGray
+        $plan = Build-RenamePlan $files $head $tail $cutoff
+
+        Clear-Host
+        Write-BoxTop
+        Write-BoxLine -Text "A N T E P R I M A   R I N O M I N A   (DRY-RUN)" -Align Center -Color Cyan
+        Write-BoxSep
+        Write-BoxLine -Text ("  Scope       : {0} ({1} file)" -f $scopeLabel, $files.Count) -Color White
+        Write-BoxLine -Text ("  Head / Tail : '{0}' / '{1}'" -f $head, $tail) -Color White
+        $cutTxt = if ($cutoff -eq 0) { "0 (mezzanotte standard)" } else { "$cutoff (00:00..$($cutoff-1):59 -> giorno precedente)" }
+        Write-BoxLine -Text ("  Cambio giorno: ore {0}" -f $cutTxt) -Color Gray
+        $srcTxt = "nome={0}, metadati={1}, file={2}" -f $plan.DateSources['nome'], $plan.DateSources['meta'], $plan.DateSources['file']
+        Write-BoxLine -Text ("  Sorgente date: {0}" -f $srcTxt) -Color Gray
+
+        # Riepilogo per giorno (utile per intere schede SD multi-giorno)
+        $dayParts = @()
+        foreach ($dk in $plan.DayCounts.Keys) {
+            $dObj = $plan.DayCounts[$dk]
+            $dayParts += ("{0} ({1})" -f $dObj.Label, $dObj.Count)
+        }
+        $daySummary = $dayParts -join ' | '
+        Write-BoxLine -Text ("  Giorni ({0}) : {1}" -f $plan.DayCounts.Count, $daySummary) -Color Cyan
+        Write-BoxSep
+        Write-BoxLine -Text ("  Da rinominare: {0}  |  Sidecar abbinati: {1}  |  Gia' rinominati: {2}  |  Conflitti: {3}" -f $plan.OkCount, $plan.SidecarCount, $plan.AlreadyCount, $plan.ConflictCount) -Color $(if ($plan.ConflictCount -gt 0) { 'Yellow' } else { 'Green' })
+        if ($plan.AnySanitized) {
+            Write-BoxLine -Text "  Nota: caratteri non validi (\ / : * ? "" < > |) sostituiti con '-'" -Color Yellow
+        }
+        Write-BoxSep
+
+        $maxPreview = if ($showAll) { $plan.Rows.Count } else { 15 }
+        $shown = 0
+        foreach ($row in $plan.Rows) {
+            if ($shown -ge $maxPreview) {
+                Write-BoxLine -Text ("  ... e altri {0} file (premi [t] per mostrare tutti)" -f ($plan.Rows.Count - $shown)) -Color DarkGray
+                break
+            }
+            $shown++
+            if ($row.Status -eq 'OK') {
+                Write-BoxLine -Text ("  [{0}] {1}" -f $row.DateSource, $row.OldName) -Color Gray
+                Write-BoxLine -Text ("     -> {0}" -f $row.NewName) -Color Green
+                if ($row.Sidecars.Count -gt 0) {
+                    $scNames = ($row.Sidecars | ForEach-Object { $_.NewName }) -join ', '
+                    Write-BoxLine -Text ("     + sidecar: {0}" -f $scNames) -Color DarkCyan
+                }
+            } elseif ($row.Status -eq 'GIA RINOMINATO') {
+                Write-BoxLine -Text ("  [GIA' RINOMINATO] {0}" -f $row.OldName) -Color DarkGray
+            } elseif ($row.Status -eq 'CONFLITTO') {
+                Write-BoxLine -Text ("  [CONFLITTO] {0} -> {1}" -f $row.OldName, $row.NewName) -Color Red
+            } else {
+                Write-BoxLine -Text ("  [INVARIATO] {0}" -f $row.OldName) -Color DarkGray
+            }
+        }
+        Write-BoxBottom
+
+        $pad = Get-BoxPad
+        Write-Host ("`n{0}[s] Applica  [m] Modifica head/tail  [g] Ora cambio giorno  [t] Tutti  [n] Annulla" -f $pad) -ForegroundColor Cyan
+        $act = (Read-BoxPrompt "Azione").ToLowerInvariant()
+
+        if ($act -eq 'm') {
+            $editInputs = $true
+            continue
+        } elseif ($act -eq 'g') {
+            $cutoff = Read-IntRange 'Ora cambio giorno (0=mezzanotte, es. 4 = fino alle 03:59 nel giorno prec.)' $cutoff 0 12
+            continue
+        } elseif ($act -eq 't') {
+            $showAll = -not $showAll
+            continue
+        } elseif ($act -in @('n', 'q', '0', '')) {
+            return
+        } elseif ($act -in @('s', 'si', 'y', 'yes')) {
+            if ($plan.OkCount -eq 0) {
+                Write-Host "`n  Nessun file da rinominare." -ForegroundColor Yellow
+                Wait-Enter
+                return
+            }
+
+            $done = 0
+            $doneSidecars = 0
+            $errors = 0
+            $undoItems = @()
+
+            foreach ($row in $plan.Rows) {
+                if ($row.Status -ne 'OK') { continue }
+                try {
+                    if (Invoke-SafeRename $row.OldFull $row.NewFull) {
+                        $done++
+                        $undoItems += [PSCustomObject]@{
+                            OldRel = (Get-RelativePathFromRoot $script:Cfg.SourceDir $row.OldFull)
+                            NewRel = (Get-RelativePathFromRoot $script:Cfg.SourceDir $row.NewFull)
+                        }
+                        foreach ($sc in $row.Sidecars) {
+                            try {
+                                if (Invoke-SafeRename $sc.OldFull $sc.NewFull) {
+                                    $doneSidecars++
+                                    $undoItems += [PSCustomObject]@{
+                                        OldRel = (Get-RelativePathFromRoot $script:Cfg.SourceDir $sc.OldFull)
+                                        NewRel = (Get-RelativePathFromRoot $script:Cfg.SourceDir $sc.NewFull)
+                                    }
+                                }
+                            } catch {
+                                $errors++
+                            }
+                        }
+                    } else {
+                        $errors++
+                    }
+                } catch {
+                    $errors++
+                }
+            }
+
+            if ($undoItems.Count -gt 0) {
+                $batches = @(Read-RenameUndoBatches)
+                $batches += [PSCustomObject]@{
+                    Timestamp = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss', $script:Inv)
+                    Head      = $head
+                    Tail      = $tail
+                    Items     = @($undoItems)
+                }
+                Write-RenameUndoBatches $batches
+            }
+
+            $script:Cfg.RenameHead = $head
+            $script:Cfg.RenameTail = $tail
+            $script:Cfg.RenameDayCutoffHour = $cutoff
+            Save-Config
+
+            Write-Host ("`n  Completato! Rinominati: {0} file (+ {1} sidecar)  |  Errori: {2}" -f $done, $doneSidecars, $errors) -ForegroundColor $(if ($errors -gt 0) { 'Yellow' } else { 'Green' })
+            Write-Host ("  Undo disponibile dal menu [14] -> [U] (salvato in {0})." -f $script:RenameUndoFileName) -ForegroundColor DarkGray
+            Wait-Enter
+            return
+        }
+    }
+}
+
 function Show-SettingsMenu {
     while ($true) {
         Clear-Host
@@ -3257,6 +3977,7 @@ function Show-MainMenu {
         Write-BoxLine -Text "  CARTELLA E ANALISI" -Color DarkCyan
         Write-BoxLine -Text "   [1] Scegli cartella sorgente (trascina o premi Invio per sfogliare)" -Color White
         Write-BoxLine -Text "   [2] Analizza cartella (elenco video, foto e riepilogo libreria audio)" -Color White
+        Write-BoxLine -Text "   [14] Rinomina file in massa (prefisso/suffisso, data auto, undo)" -Color White
 
         Write-BoxLine -Text "  VIDEO (HEVC + VMAF + LUT)" -Color DarkCyan
         Write-BoxLine -Text "   [3] Comprimi VIDEO (solo compressione)" -Color White
@@ -3288,6 +4009,7 @@ function Show-MainMenu {
             '11' { Show-VideoTest }
             '12' { Start-Batch 'master' }
             '13' { Select-Lut }
+            '14' { Show-BulkRename }
             '6'  { Show-SettingsMenu }
             '7'  { Start-Batch 'full' 'photo' }
             '8'  { Start-Batch 'verify' 'photo' }

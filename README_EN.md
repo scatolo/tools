@@ -144,6 +144,7 @@ Recommended workflow when using the tool on a new camera:
 │   FOLDER AND ANALYSIS                                                        │
 │    [1] Select source folder (drag-and-drop or press Enter to browse)         │
 │    [2] Analyze folder (scan video, photos, and audio)                        │
+│    [14] Bulk rename files (head/tail prefix/suffix, auto date, undo)         │
 │   VIDEO (HEVC + VMAF + LUT)                                                  │
 │    [3] Compress VIDEO (compression only)                                     │
 │    [4] Compress VIDEO + verify VMAF + auto-retry                *recommended │
@@ -166,6 +167,7 @@ Recommended workflow when using the tool on a new camera:
 |---|---|---|
 | **1** | Set the source folder. | Remembered across sessions. Accepts drag-and-drop or, if Enter is pressed empty, opens the native OS folder picker dialog. |
 | **2** | Lists found media with technical parameters. | Read-only. Displays video color profiles (`Trc`), resolutions, codecs, and audio files. |
+| **14** | **Bulk rename** files in the source folder. | Adds a **Head** (prefix) and/or **Tail** (suffix) with dynamic per-file date placeholders (e.g. `Croatia {{data}} - `), syncs sidecars (`.SRT`/`.XML`/`.XMP`), shows a dry-run preview, and supports **Undo (`[U]`)**. |
 | **3** | Compresses videos without VMAF verification. | Faster, but provides no objective quality guarantee. |
 | **4** | Compresses, measures VMAF, and automatically retries sub-threshold files. | Standard mode. Displays a dynamic progress bar. Existing outputs are verified, not re-encoded. |
 | **5** | Measures VMAF on already existing outputs. | Useful to check files produced earlier or with different settings. |
@@ -271,7 +273,10 @@ Created alongside the script and updated whenever settings change. Can also be e
   "OpusCover": true,
   "OpusExtensions": [".wav", ".flac"],
   "OpusCoverNames": ["cover", "folder", "front", "album"],
-  "OpusCoverExts": [".jpg", ".jpeg", ".png"]
+  "OpusCoverExts": [".jpg", ".jpeg", ".png"],
+  "RenameHead": "",
+  "RenameTail": "",
+  "RenameDayCutoffHour": 0
 }
 ```
 
@@ -401,6 +406,16 @@ Option `[10]` converts **WAV** and **FLAC** files to **Opus** (Ogg container, `l
 1. Looks for an image file in the source directory named `cover`, `folder`, `front`, or `album` (`.jpg`/`.jpeg`/`.png`) and copies it to `opus/`.
 2. If none is found, **extracts** the embedded picture from one of the FLAC files in the folder and saves it as `cover.jpg` (or `.png`).
 3. If no artwork exists, no file is created. Existing artwork in `opus/` is never overwritten.
+
+### 7.4 Bulk Rename in Source Folder (`[14]`)
+
+Option **`[14]`** adds a prefix (**Head**) and/or suffix (**Tail**, before extension) to files in the source folder—ideal for both single-day batches and full multi-day vacation SD cards.
+
+- **Scope selector:** choose `[1]` Video, `[2]` Photos, `[3]` Video + Photos, `[4]` Audio, or `[5]` All files. Output folders (`out`, `colored`, `opus`, `m4a`, `aac`, `mp3`) and CSV logs are always excluded.
+- **Dynamic date placeholders:** `{data}` (`8 ago 2026`), `{data0}` (`08 ago 2026`), `{YYYY-MM-DD}`, `{DD-MM-YYYY}`, `{YYYYMMDD}`, `{YYYY}`, `{MM}`, `{DD}`, `{D}`, `{mese}`, `{HH-mm}`, `{HHmmss}`, and batch counters `{n}`, `{nn}`, `{nnn}`. Extra braces remain literal (`Croatia {{data}} - ` → `Croatia {8 ago 2026} - DJI_...`).
+- **Cascade date detection:** filename regex (`DJI_...`, `VID_...`, `IMG_...`, `PXL_...`, `YYYY-MM-DD_HH-MM-SS`) → internal metadata (`ffprobe` `creation_time` / EXIF `DateTimeOriginal`) → file modification time.
+- **Day cutoff hour (`RenameDayCutoffHour`):** adjustable in preview with `[g]` (default `0` = midnight; e.g. `4` assigns clips recorded between `00:00` and `03:59` to the previous day).
+- **Safety, sidecar sync & Undo:** paired sidecars (`.SRT`, `.XML`, `.XMP`) are renamed alongside their media file; already-prefixed/suffixed files are skipped; dry-run preview checks collisions before renaming; every batch is recorded in `<source>/.squeeze_rename_undo.json` and can be reverted via `[14]` → **`[U]`**.
 
 ---
 

@@ -142,6 +142,7 @@ Workflow consigliato, la prima volta che usi lo strumento su una nuova fotocamer
 │   CARTELLA E ANALISI                                                         │
 │    [1] Scegli cartella sorgente (trascina o premi Invio per sfogliare)       │
 │    [2] Analizza cartella (elenco video, foto e libreria audio)               │
+│    [14] Rinomina file in massa (prefisso/suffisso, data auto, undo)          │
 │   VIDEO (HEVC + VMAF + LUT)                                                  │
 │    [3] Comprimi VIDEO (solo compressione)                                    │
 │    [4] Comprimi VIDEO + verifica VMAF + retry auto              *consigliato │
@@ -164,6 +165,7 @@ Workflow consigliato, la prima volta che usi lo strumento su una nuova fotocamer
 |---|---|---|
 | **1** | Imposta la cartella sorgente. | Viene ricordata alla prossima apertura. Accetta il trascinamento o, premendo Invio a vuoto, apre la finestra di dialogo grafica nativa (FolderBrowserDialog su Windows / Zenity, Kdialog o Tkinter su Linux). |
 | **2** | Elenca i file trovati con i loro parametri. | Non modifica nulla. Mostra profilo colore (`Trc`) dei video, qualità foto e metadati della libreria audio (codec, kHz, durata, Artista, Album, copertina). |
+| **14** | **Rinomina file in massa** nella cartella sorgente. | Aggiunge prefisso (**head**) e/o suffisso (**tail**) con segnaposto data automatici (es. `Croatia {{data}} - `), sincronizza i sidecar (`.SRT`/`.XML`/`.XMP`), mostra anteprima *dry-run* e supporta **Undo (`[U]`)**. |
 | **3** | Comprime i video senza verificare. | Più veloce, ma senza garanzia di qualità. |
 | **4** | Comprime, misura il VMAF e ricodifica da solo i file sotto soglia. | La modalità normale. Mostra la barra di avanzamento dinamica. Un output già presente viene verificato, non rifatto. |
 | **5** | Misura il VMAF di output già esistenti. | Utile per controllare file fatti in altro modo. |
@@ -282,7 +284,10 @@ Viene creato accanto allo script e riscritto a ogni modifica. Puoi editarlo a ma
   "OpusCover": true,
   "OpusExtensions": [".wav", ".flac", ".mp3", ".aiff", ".aif", ".m4a", ".aac", ".ogg", ".oga", ".wma", ".ape", ".alac", ".opus"],
   "OpusCoverNames": ["cover", "folder", "front", "album", "albumart", "albumcover"],
-  "OpusCoverExts": [".jpg", ".jpeg", ".png"]
+  "OpusCoverExts": [".jpg", ".jpeg", ".png"],
+  "RenameHead": "",
+  "RenameTail": "",
+  "RenameDayCutoffHour": 0
 }
 ```
 
@@ -430,6 +435,28 @@ La voce `[10]` integra nativamente le funzionalità di **musNav** insieme al ris
 1. se il file audio sorgente ha una **copertina incorporata** (JPEG/PNG/WebP), la estrae come `cover.jpeg` (copia diretta dello stream se già MJPEG, ricodifica JPEG `-q:v 2` se PNG/WebP);
 2. altrimenti cerca nella cartella sorgente un'immagine (`cover`, `folder`, `front`, `album`, `albumart`, `albumcover` con estensione `.jpg`/`.jpeg`/`.png`, o qualsiasi altra immagine nella cartella): copia direttamente i `.jpg`/`.jpeg` e converte i `.png` in `cover.jpeg`;
 3. se nella cartella di destinazione esiste già una copertina e `Sovrascrivi` è disattivato, non viene riscritta.
+
+### 7.4 Rinomina massiva nella cartella sorgente (`[14]`)
+
+La voce **`[14]`** permette di aggiungere un prefisso (**Head**) e/o un suffisso (**Tail**, prima dell'estensione) ai file presenti nella cartella sorgente, sia per una singola giornata sia per un'intera scheda SD multi-giorno.
+
+- **Selezione file:** scegli al volo su cosa operare (`[1]` Video, `[2]` Foto, `[3]` Video + Foto, `[4]` Audio, `[5]` Tutti i file). Le cartelle di output (`out`, `colored`, `opus`, `m4a`, `aac`, `mp3`) e i log CSV vengono sempre esclusi.
+- **Segnaposto dinamici per la data:**
+  - `{data}` → `8 ago 2026` (`{data0}` → `08 ago 2026`, `{mese}` → `ago`)
+  - `{YYYY-MM-DD}` → `2026-08-08`, `{DD-MM-YYYY}` → `08-08-2026`, `{YYYYMMDD}` → `20260808`
+  - `{YYYY}`, `{MM}`, `{DD}`, `{D}`, `{HH-mm}`, `{HHmmss}`
+  - `{n}`, `{nn}`, `{nnn}` → contatore progressivo del lotto (`1`, `01`, `001`)
+  - **Graffe letterali:** vengono sostituiti solo i segnaposto noti; scrivendo `Croatia {{data}} - ` ottieni esattamente `Croatia {8 ago 2026} - DJI_20260808141011_0145_D.MP4`.
+- **Rilevamento data a cascata:**
+  1. **Nome file** (es. `DJI_20260808141011_...`, `VID_...`, `IMG_...`, `PXL_...`, `YYYY-MM-DD_HH-MM-SS`);
+  2. **Metadati interni** (solo se il nome non ha data, es. Sony `C0070.MP4` / `DSC01234.JPG`): `ffprobe` (`creation_time`) per i video, `exiftool` o `magick` (`DateTimeOriginal`) per le foto;
+  3. **Fallback:** data di modifica del file.
+- **Ora cambio giorno (`RenameDayCutoffHour`):** modificabile al volo in anteprima con `[g]` (default `0` = mezzanotte). Impostando es. `4`, le clip girate dopo la mezzanotte (tra `00:00` e `03:59`) vengono assegnate al giorno precedente.
+- **Sicurezza, sidecar e Undo:**
+  - I file sidecar affiancati (`.SRT`, `.XML`, `.XMP`, es. `C0070M01.XML`) vengono rinominati in sincrono con il file principale;
+  - Se un file inizia già con lo stesso prefisso (o termina con lo stesso suffisso), viene marcato `GIA RINOMINATO` e saltato;
+  - Prima di applicare mostra sempre l'anteprima *dry-run* con il riepilogo per giorno e il controllo collisioni;
+  - Ogni lotto salvato scrive un record in `<sorgente>/.squeeze_rename_undo.json`, ripristinabile in qualsiasi momento da `[14]` → **`[U]` Annulla ultima rinomina**.
 
 ---
 

@@ -35,7 +35,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime
+import uuid
+from datetime import datetime, timedelta
 from pathlib import Path
 
 try:
@@ -113,7 +114,10 @@ cfg = {
     'OpusCover': True,
     'OpusExtensions': ['.wav', '.flac', '.mp3', '.aiff', '.aif', '.m4a', '.aac', '.ogg', '.oga', '.wma', '.ape', '.alac', '.opus'],
     'OpusCoverNames': ['cover', 'folder', 'front', 'album', 'albumart', 'albumcover'],
-    'OpusCoverExts': ['.jpg', '.jpeg', '.png']
+    'OpusCoverExts': ['.jpg', '.jpeg', '.png'],
+    'RenameHead': '',
+    'RenameTail': '',
+    'RenameDayCutoffHour': 0
 }
 
 def import_config():
@@ -146,6 +150,13 @@ def import_config():
         cfg['MasterVerify'] = bool(cfg.get('MasterVerify', True))
         if cfg.get('LutInterp') not in ('tetrahedral', 'trilinear', 'pyramid', 'prism', 'nearest'):
             cfg['LutInterp'] = 'tetrahedral'
+        cfg['RenameHead'] = str(cfg.get('RenameHead') or '')
+        cfg['RenameTail'] = str(cfg.get('RenameTail') or '')
+        try:
+            cut_h = int(cfg.get('RenameDayCutoffHour', 0))
+        except (TypeError, ValueError):
+            cut_h = 0
+        cfg['RenameDayCutoffHour'] = max(0, min(12, cut_h))
     except Exception:
         return
     if path != config_path:
@@ -2973,6 +2984,657 @@ def select_lut():
             except ValueError:
                 pass
 
+# ----------------------------------------------------------------------------
+#  RINOMINA MASSIVA ([14])
+# ----------------------------------------------------------------------------
+ITALIAN_MONTHS = ['', 'gen', 'feb', 'mar', 'apr', 'mag', 'giu', 'lug', 'ago', 'set', 'ott', 'nov', 'dic']
+RENAME_UNDO_FILENAME = '.squeeze_rename_undo.json'
+
+def get_rename_exclude_dirs():
+    src = Path(cfg['SourceDir'])
+    return [
+        get_out_dir(),
+        get_master_out_dir(),
+        str(src / 'colored'),
+        get_opus_dir(),
+        str(src / 'opus'),
+        str(src / 'm4a'),
+        str(src / 'aac'),
+        str(src / 'mp3'),
+        str(src / 'out'),
+    ]
+
+def get_rename_target_files(scope='video'):
+    src = Path(cfg['SourceDir'])
+    if not src.is_dir():
+        return []
+    excl = get_rename_exclude_dirs()
+    video_exts = {e.lower() for e in cfg['Extensions']}
+    photo_exts = {e.lower() for e in cfg['PhotoExtensions']}
+    audio_exts = {e.lower() for e in cfg['OpusExtensions']}
+    side_exts = {e.lower() for e in cfg['SidecarExts']}
+
+    iterator = src.rglob('*') if cfg.get('Recurse') else src.iterdir()
+    all_files = []
+    for f in iterator:
+        if not f.is_file():
+            continue
+        if any(is_under(f, d) for d in excl):
+            continue
+        if f.name.lower() == RENAME_UNDO_FILENAME:
+            continue
+        if f.name.startswith('squeeze_log_') and f.suffix.lower() == '.csv':
+            continue
+        if f.suffix.lower() == '.part':
+            continue
+        all_files.append(f)
+    all_files.sort()
+
+    if scope == 'all':
+        media_exts = video_exts | photo_exts | audio_exts
+        media_by_dir = {}
+        for f in all_files:
+            if f.suffix.lower() in media_exts:
+                d_key = str(f.parent).lower() if os.name == 'nt' else str(f.parent)
+                media_by_dir.setdefault(d_key, []).append(f.stem.lower())
+        filtered = []
+        for f in all_files:
+            if f.suffix.lower() in side_exts:
+                d_key = str(f.parent).lower() if os.name == 'nt' else str(f.parent)
+                st = f.stem.lower()
+                if any(st.startswith(mb) for mb in media_by_dir.get(d_key, [])):
+                    continue
+            filtered.append(f)
+        return filtered
+
+    if scope == 'photo':
+        exts = photo_exts
+    elif scope == 'media':
+        exts = video_exts | photo_exts
+    elif scope == 'audio':
+        exts = audio_exts
+    else:
+        exts = video_exts
+
+    return [f for f in all_files if f.suffix.lower() in exts]
+
+def get_date_from_filename(base_name):
+    patterns = [
+        (re.compile(r'(?:^|[^0-9])(?:DJI|VID|IMG|PXL|MVIMG)[_-]?(\d{4})(\d{2})(\d{2})[_-]?(\d{2})(\d{2})(\d{2})(?:[^0-9]|$)', re.IGNORECASE), True),
+        (re.compile(r'(?:^|[^0-9])(\d{4})(\d{2})(\d{2})[_-](\d{2})(\d{2})(\d{2})(?:[^0-9]|$)'), True),
+        (re.compile(r'(?:^|[^0-9])(\d{4})-(\d{2})-(\d{2})[T _-](\d{2})[:-](\d{2})[:-](\d{2})(?:[^0-9]|$)'), True),
+        (re.compile(r'(?:^|[^0-9])(\d{4})-(\d{2})-(\d{2})(?:[^0-9]|$)'), False),
+    ]
+    for rx, has_time in patterns:
+        m = rx.search(base_name)
+        if not m:
+            continue
+        try:
+            yr, mo, dy = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if not (1990 <= yr <= 2099 and 1 <= mo <= 12 and 1 <= dy <= 31):
+                continue
+            if has_time:
+                hr, mn, sc = int(m.group(4)), int(m.group(5)), int(m.group(6))
+                if not (0 <= hr <= 23 and 0 <= mn <= 59 and 0 <= sc <= 59):
+                    continue
+                return datetime(yr, mo, dy, hr, mn, sc), True
+            return datetime(yr, mo, dy, 12, 0, 0), False
+        except ValueError:
+            continue
+    return None
+
+def get_file_media_date(file_path):
+    p = Path(file_path)
+    from_name = get_date_from_filename(p.stem)
+    if from_name is not None:
+        return from_name[0], 'nome', from_name[1]
+
+    ext = p.suffix.lower()
+    video_exts = {e.lower() for e in cfg['Extensions']}
+    photo_exts = {e.lower() for e in cfg['PhotoExtensions']}
+
+    if ext in video_exts and has_ffmpeg:
+        try:
+            res = subprocess.run(
+                ['ffprobe', '-v', 'quiet', '-print_format', 'json',
+                 '-show_entries', 'format_tags=creation_time:stream_tags=creation_time',
+                 '--', str(p)],
+                capture_output=True, text=True, encoding='utf-8', errors='replace'
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                obj = json.loads(res.stdout)
+                ct = (obj.get('format', {}).get('tags', {}) or {}).get('creation_time')
+                if not ct:
+                    for st in obj.get('streams', []) or []:
+                        ct = (st.get('tags', {}) or {}).get('creation_time')
+                        if ct:
+                            break
+                if ct:
+                    ct_s = str(ct).strip()
+                    if ct_s.endswith('Z'):
+                        ct_s = ct_s[:-1] + '+00:00'
+                    dt = datetime.fromisoformat(ct_s)
+                    if dt.tzinfo is not None:
+                        dt = dt.astimezone().replace(tzinfo=None)
+                    return dt, 'meta', True
+        except Exception:
+            pass
+    elif ext in photo_exts:
+        if exiftool_exe:
+            try:
+                res = subprocess.run(
+                    [exiftool_exe, '-s3', '-d', '%Y-%m-%d %H:%M:%S',
+                     '-DateTimeOriginal', '-CreateDate', '--', str(p)],
+                    capture_output=True, text=True, encoding='utf-8', errors='replace'
+                )
+                for ln in (res.stdout or '').splitlines():
+                    s = ln.strip()
+                    if s:
+                        return datetime.strptime(s, '%Y-%m-%d %H:%M:%S'), 'meta', True
+            except Exception:
+                pass
+        elif magick_exe:
+            try:
+                res = subprocess.run(
+                    [magick_exe, 'identify', '-format', '%[EXIF:DateTimeOriginal]', '--', str(p)],
+                    capture_output=True, text=True, encoding='utf-8', errors='replace'
+                )
+                raw = (res.stdout or '').strip()
+                if raw:
+                    return datetime.strptime(raw, '%Y:%m:%d %H:%M:%S'), 'meta', True
+            except Exception:
+                pass
+
+    return datetime.fromtimestamp(p.stat().st_mtime), 'file', True
+
+def sanitize_rename_part(text):
+    if not text:
+        return '', False
+    clean = re.sub(r'[\\/:*?"<>|]', '-', text)
+    return clean, (clean != text)
+
+_RENAME_TOKEN_RX = re.compile(
+    r'\{(?:YYYY-MM-DD|DD-MM-YYYY|YYYYMMDD|data0|data|YYYY|MM|DD|D|mese|HH-mm|HHmmss|nnn|nn|n)\}'
+)
+
+def expand_rename_template(template, dt, index):
+    if not template:
+        return ''
+    mese = ITALIAN_MONTHS[dt.month]
+    mapping = {
+        '{YYYY-MM-DD}': dt.strftime('%Y-%m-%d'),
+        '{DD-MM-YYYY}': dt.strftime('%d-%m-%Y'),
+        '{YYYYMMDD}': dt.strftime('%Y%m%d'),
+        '{data0}': f"{dt.day:02d} {mese} {dt.year}",
+        '{data}': f"{dt.day} {mese} {dt.year}",
+        '{YYYY}': f"{dt.year:04d}",
+        '{MM}': f"{dt.month:02d}",
+        '{DD}': f"{dt.day:02d}",
+        '{D}': f"{dt.day}",
+        '{mese}': mese,
+        '{HH-mm}': dt.strftime('%H-%M'),
+        '{HHmmss}': dt.strftime('%H%M%S'),
+        '{nnn}': f"{index:03d}",
+        '{nn}': f"{index:02d}",
+        '{n}': f"{index}",
+    }
+    return _RENAME_TOKEN_RX.sub(lambda m: mapping.get(m.group(0), m.group(0)), template)
+
+def _path_key(p):
+    s = str(p)
+    return s.lower() if os.name == 'nt' else s
+
+def get_paired_sidecars(file_path, primary_keys):
+    p = Path(file_path)
+    side_exts = {e.lower() for e in cfg['SidecarExts']}
+    base_low = p.stem.lower()
+    res = []
+    try:
+        for s in sorted(p.parent.iterdir()):
+            if not s.is_file():
+                continue
+            if _path_key(s) in primary_keys:
+                continue
+            if s.suffix.lower() not in side_exts:
+                continue
+            if s.stem.lower().startswith(base_low):
+                suffix = s.stem[len(p.stem):]
+                res.append((s, suffix))
+    except Exception:
+        pass
+    return res
+
+def build_rename_plan(files, head, tail, cutoff_hour=0):
+    primary_keys = {_path_key(f) for f in files}
+    planned_targets = set()
+    rows = []
+    day_counts = {}
+    src_counts = {'nome': 0, 'meta': 0, 'file': 0}
+    ok_count = 0
+    already_count = 0
+    unchanged_count = 0
+    conflict_count = 0
+    sidecar_count = 0
+    any_sanitized = False
+
+    for idx, f in enumerate(files, start=1):
+        dt, d_src, has_time = get_file_media_date(f)
+        eff_dt = dt
+        if cutoff_hour > 0 and has_time and eff_dt.hour < cutoff_hour:
+            eff_dt = eff_dt - timedelta(days=1)
+        src_counts[d_src] = src_counts.get(d_src, 0) + 1
+
+        day_key = eff_dt.strftime('%Y-%m-%d')
+        day_label = f"{eff_dt.day} {ITALIAN_MONTHS[eff_dt.month]} {eff_dt.year}"
+        if day_key not in day_counts:
+            day_counts[day_key] = {'Label': day_label, 'Count': 0}
+        day_counts[day_key]['Count'] += 1
+
+        raw_h = expand_rename_template(head, eff_dt, idx)
+        raw_t = expand_rename_template(tail, eff_dt, idx)
+        exp_h, san_h = sanitize_rename_part(raw_h)
+        exp_t, san_t = sanitize_rename_part(raw_t)
+        if san_h or san_t:
+            any_sanitized = True
+
+        already_h = bool(exp_h) and f.stem.lower().startswith(exp_h.lower())
+        already_t = bool(exp_t) and f.stem.lower().endswith(exp_t.lower())
+
+        status = 'OK'
+        new_name = f.name
+        new_full = f
+        paired = []
+
+        if exp_h == '' and exp_t == '':
+            status = 'INVARIATO'
+            unchanged_count += 1
+        elif (exp_h == '' or already_h) and (exp_t == '' or already_t):
+            status = 'GIA RINOMINATO'
+            already_count += 1
+        else:
+            new_base = exp_h + f.stem + exp_t
+            new_name = new_base + f.suffix
+            new_full = f.parent / new_name
+            new_key = _path_key(new_full)
+            old_key = _path_key(f)
+
+            exists_other = (new_key != old_key) and new_full.exists()
+            if exists_other or new_key in planned_targets:
+                status = 'CONFLITTO'
+                conflict_count += 1
+            else:
+                planned_targets.add(new_key)
+                ok_count += 1
+                for sc, sc_suffix in get_paired_sidecars(f, primary_keys):
+                    sc_new_name = new_base + sc_suffix + sc.suffix
+                    sc_new_full = sc.parent / sc_new_name
+                    sc_new_key = _path_key(sc_new_full)
+                    sc_old_key = _path_key(sc)
+                    sc_exists = (sc_new_key != sc_old_key) and sc_new_full.exists()
+                    if not sc_exists and sc_new_key not in planned_targets:
+                        planned_targets.add(sc_new_key)
+                        paired.append({
+                            'OldFull': str(sc),
+                            'OldName': sc.name,
+                            'NewFull': str(sc_new_full),
+                            'NewName': sc_new_name,
+                        })
+                        sidecar_count += 1
+
+        rows.append({
+            'File': f,
+            'OldFull': str(f),
+            'OldName': f.name,
+            'NewFull': str(new_full),
+            'NewName': new_name,
+            'Status': status,
+            'DateSource': d_src,
+            'EffDate': eff_dt,
+            'DayLabel': day_label,
+            'Sidecars': paired,
+        })
+
+    ordered_days = {k: day_counts[k] for k in sorted(day_counts.keys())}
+    return {
+        'Rows': rows,
+        'DayCounts': ordered_days,
+        'DateSources': src_counts,
+        'OkCount': ok_count,
+        'AlreadyCount': already_count,
+        'UnchangedCount': unchanged_count,
+        'ConflictCount': conflict_count,
+        'SidecarCount': sidecar_count,
+        'AnySanitized': any_sanitized,
+    }
+
+def get_rename_undo_path():
+    return Path(cfg['SourceDir']) / RENAME_UNDO_FILENAME
+
+def read_rename_undo_batches():
+    u_path = get_rename_undo_path()
+    if not u_path.is_file():
+        return []
+    try:
+        with open(u_path, 'r', encoding='utf-8-sig') as f:
+            raw = json.load(f)
+        if not isinstance(raw, list):
+            return []
+        return [b for b in raw if isinstance(b, dict) and b.get('Items')]
+    except Exception:
+        return []
+
+def write_rename_undo_batches(batches):
+    u_path = get_rename_undo_path()
+    if not batches:
+        try:
+            if u_path.exists():
+                u_path.unlink()
+        except Exception:
+            pass
+        return
+    try:
+        with open(u_path, 'w', encoding='utf-8') as f:
+            json.dump(batches, f, indent=2, ensure_ascii=False)
+    except Exception:
+        pass
+
+def safe_rename_file(src_path, dst_path):
+    src = Path(src_path)
+    dst = Path(dst_path)
+    if str(src).lower() == str(dst).lower() and os.name == 'nt':
+        if str(src) == str(dst):
+            return True
+        tmp = src.parent / f"__sqtmp_{uuid.uuid4().hex[:8]}_{dst.name}"
+        os.rename(src, tmp)
+        os.rename(tmp, dst)
+        return True
+    if str(src) == str(dst):
+        return True
+    if dst.exists():
+        return False
+    os.rename(src, dst)
+    return True
+
+def get_relative_path_from_root(root_dir, full_path):
+    try:
+        return Path(full_path).resolve().relative_to(Path(root_dir).resolve()).as_posix()
+    except Exception:
+        return Path(full_path).name
+
+def invoke_rename_undo():
+    batches = read_rename_undo_batches()
+    if not batches:
+        print_color("\n  Nessuna rinomina precedente da annullare in questa cartella.", YELLOW)
+        wait_enter()
+        return
+
+    last = batches[-1]
+    items = last.get('Items', [])
+    src_root = Path(cfg['SourceDir'])
+
+    clear_screen()
+    write_box_top()
+    write_box_line("A N N U L L A   U L T I M A   R I N O M I N A", align="Center", color=YELLOW)
+    write_box_sep()
+    write_box_line(f"  Lotto del   : {last.get('Timestamp', '')}")
+    write_box_line(f"  Head / Tail : '{last.get('Head', '')}' / '{last.get('Tail', '')}'", color=GRAY)
+    write_box_line(f"  File        : {len(items)} elementi (inclusi eventuali sidecar)")
+    write_box_sep()
+
+    ready = []
+    missing = 0
+    conflicts = 0
+    for it in items:
+        cur_full = src_root / it['NewRel']
+        orig_full = src_root / it['OldRel']
+        if not cur_full.is_file():
+            missing += 1
+        elif _path_key(cur_full) != _path_key(orig_full) and orig_full.exists():
+            conflicts += 1
+        else:
+            ready.append({'CurFull': cur_full, 'OrigFull': orig_full, 'NewRel': it['NewRel'], 'OldRel': it['OldRel']})
+
+    for i, r in enumerate(ready):
+        if i >= 15:
+            write_box_line(f"  ... e altri {len(ready) - i} file", color=GRAY)
+            break
+        write_box_line(f"  {r['NewRel']}", color=GRAY)
+        write_box_line(f"    -> {r['OldRel']}", color=GREEN)
+    if missing > 0:
+        write_box_line(f"  Mancanti (gia' spostati/rinominati): {missing}", color=YELLOW)
+    if conflicts > 0:
+        write_box_line(f"  Conflitti (destinazione occupata)   : {conflicts}", color=RED)
+    write_box_bottom()
+
+    if not ready:
+        print_color("\n  Nessun file ripristinabile.", YELLOW)
+        wait_enter()
+        return
+
+    ans = read_box_prompt(f"Ripristinare {len(ready)} file ai nomi originali? (s/n)").lower()
+    if ans not in ('s', 'si', 'y', 'yes'):
+        return
+
+    restored = 0
+    failed = 0
+    for r in reversed(ready):
+        try:
+            if safe_rename_file(r['CurFull'], r['OrigFull']):
+                restored += 1
+            else:
+                failed += 1
+        except Exception:
+            failed += 1
+
+    if failed == 0 and missing == 0 and conflicts == 0:
+        write_rename_undo_batches(batches[:-1])
+
+    print_color(f"\n  Ripristinati: {restored}  |  Errori: {failed}", YELLOW if failed > 0 else GREEN)
+    wait_enter()
+
+def show_bulk_rename():
+    if not cfg.get('SourceDir') or not os.path.isdir(cfg['SourceDir']):
+        print_color("\n  Seleziona prima una cartella sorgente con [1].", YELLOW)
+        wait_enter()
+        return
+
+    undo_batches = read_rename_undo_batches()
+    clear_screen()
+    write_box_top()
+    write_box_line("R I N O M I N A   F I L E   I N   M A S S A", align="Center", color=CYAN)
+    write_box_sep()
+    write_box_line(f"  Cartella : {cfg['SourceDir']}")
+    write_box_line(f"  Sottocartelle : {format_on_off(bool(cfg['Recurse']))}", color=GRAY)
+    write_box_sep()
+    write_box_line("  Seleziona i file da rinominare (i sidecar .SRT/.XML/.XMP seguono automaticamente):", color=CYAN)
+    write_box_line("   [1] Solo VIDEO  (default)")
+    write_box_line("   [2] Solo FOTO")
+    write_box_line("   [3] VIDEO + FOTO")
+    write_box_line("   [4] Solo AUDIO")
+    write_box_line("   [5] Tutti i file nella cartella")
+    if undo_batches:
+        last_ts = undo_batches[-1].get('Timestamp', '')
+        write_box_line(f"   [U] Annulla ultima rinomina  (lotto del {last_ts})", color=YELLOW)
+    write_box_line("   [0] Torna al menu", color=GRAY)
+    write_box_bottom()
+
+    sc_choice = read_box_prompt("Scelta [1]").upper()
+    if sc_choice == '0':
+        return
+    if sc_choice == 'U' and undo_batches:
+        invoke_rename_undo()
+        return
+
+    scope_map = {'2': ('photo', 'Foto'), '3': ('media', 'Video + Foto'), '4': ('audio', 'Audio'), '5': ('all', 'Tutti i file')}
+    scope, scope_label = scope_map.get(sc_choice, ('video', 'Video'))
+
+    files = get_rename_target_files(scope)
+    if not files:
+        print_color(f"\n  Nessun file trovato per lo scope '{scope_label}'.", YELLOW)
+        wait_enter()
+        return
+
+    head = str(cfg.get('RenameHead') or '')
+    tail = str(cfg.get('RenameTail') or '')
+    cutoff = int(cfg.get('RenameDayCutoffHour') or 0)
+    edit_inputs = True
+    show_all = False
+
+    while True:
+        if edit_inputs:
+            clear_screen()
+            write_box_top()
+            write_box_line("R I N O M I N A   M A S S I V A   -   T E M P L A T E", align="Center", color=CYAN)
+            write_box_sep()
+            write_box_line(f"  File trovati ({scope_label}): {len(files)}")
+            write_box_sep()
+            write_box_line("  Segnaposto dinamici (data rilevata da nome -> EXIF/ffprobe -> file):", color=CYAN)
+            write_box_line("   {data} -> 8 ago 2026    {data0} -> 08 ago 2026    {mese} -> ago")
+            write_box_line("   {YYYY-MM-DD} -> 2026-08-08   {DD-MM-YYYY} -> 08-08-2026   {YYYYMMDD}")
+            write_box_line("   {YYYY} {MM} {DD} {D}    {HH-mm} {HHmmss}    {n} {nn} {nnn}")
+            write_box_sep()
+            write_box_line("  Esempio SD vacanza (le graffe extra restano letterali):", color=CYAN)
+            write_box_line("   Head: Croatia {{data}} -   =>  Croatia {8 ago 2026} - DJI_20260808...MP4", color=GREEN)
+            write_box_line("  Invio = mantieni valore tra [..]  |  '-' = svuota", color=GRAY)
+            write_box_bottom()
+
+            try:
+                in_head = input(f"\n  Head (prefisso) ['{head}']: ")
+            except (EOFError, KeyboardInterrupt):
+                return
+            if in_head == '-':
+                head = ''
+            elif in_head != '':
+                head = in_head
+
+            try:
+                in_tail = input(f"  Tail (suffisso prima dell'estensione) ['{tail}']: ")
+            except (EOFError, KeyboardInterrupt):
+                return
+            if in_tail == '-':
+                tail = ''
+            elif in_tail != '':
+                tail = in_tail
+
+            if not head and not tail:
+                print_color("\n  Sia Head sia Tail sono vuoti: nessuna rinomina impostata.", YELLOW)
+                wait_enter()
+                return
+            edit_inputs = False
+
+        print_color("\n  Analisi date e costruzione anteprima...", GRAY)
+        plan = build_rename_plan(files, head, tail, cutoff)
+
+        clear_screen()
+        write_box_top()
+        write_box_line("A N T E P R I M A   R I N O M I N A   (DRY-RUN)", align="Center", color=CYAN)
+        write_box_sep()
+        write_box_line(f"  Scope       : {scope_label} ({len(files)} file)")
+        write_box_line(f"  Head / Tail : '{head}' / '{tail}'")
+        cut_txt = "0 (mezzanotte standard)" if cutoff == 0 else f"{cutoff} (00:00..{cutoff-1}:59 -> giorno precedente)"
+        write_box_line(f"  Cambio giorno: ore {cut_txt}", color=GRAY)
+        ds = plan['DateSources']
+        write_box_line(f"  Sorgente date: nome={ds['nome']}, metadati={ds['meta']}, file={ds['file']}", color=GRAY)
+        day_parts = [f"{v['Label']} ({v['Count']})" for v in plan['DayCounts'].values()]
+        write_box_line(f"  Giorni ({len(plan['DayCounts'])}) : {' | '.join(day_parts)}", color=CYAN)
+        write_box_sep()
+        write_box_line(
+            f"  Da rinominare: {plan['OkCount']}  |  Sidecar abbinati: {plan['SidecarCount']}  |  Gia' rinominati: {plan['AlreadyCount']}  |  Conflitti: {plan['ConflictCount']}",
+            color=YELLOW if plan['ConflictCount'] > 0 else GREEN
+        )
+        if plan['AnySanitized']:
+            write_box_line("  Nota: caratteri non validi (\\ / : * ? \" < > |) sostituiti con '-'", color=YELLOW)
+        write_box_sep()
+
+        max_preview = len(plan['Rows']) if show_all else 15
+        for i, row in enumerate(plan['Rows']):
+            if i >= max_preview:
+                write_box_line(f"  ... e altri {len(plan['Rows']) - i} file (premi [t] per mostrare tutti)", color=GRAY)
+                break
+            if row['Status'] == 'OK':
+                write_box_line(f"  [{row['DateSource']}] {row['OldName']}", color=GRAY)
+                write_box_line(f"     -> {row['NewName']}", color=GREEN)
+                if row['Sidecars']:
+                    sc_names = ', '.join(sc['NewName'] for sc in row['Sidecars'])
+                    write_box_line(f"     + sidecar: {sc_names}", color=CYAN)
+            elif row['Status'] == 'GIA RINOMINATO':
+                write_box_line(f"  [GIA' RINOMINATO] {row['OldName']}", color=GRAY)
+            elif row['Status'] == 'CONFLITTO':
+                write_box_line(f"  [CONFLITTO] {row['OldName']} -> {row['NewName']}", color=RED)
+            else:
+                write_box_line(f"  [INVARIATO] {row['OldName']}", color=GRAY)
+        write_box_bottom()
+
+        pad = get_box_pad()
+        print_color(f"\n{pad}[s] Applica  [m] Modifica head/tail  [g] Ora cambio giorno  [t] Tutti  [n] Annulla", CYAN)
+        act = read_box_prompt("Azione").lower()
+
+        if act == 'm':
+            edit_inputs = True
+            continue
+        elif act == 'g':
+            cutoff = read_int_range('Ora cambio giorno (0=mezzanotte, es. 4 = fino alle 03:59 nel giorno prec.)', cutoff, 0, 12)
+            continue
+        elif act == 't':
+            show_all = not show_all
+            continue
+        elif act in ('n', 'q', '0', ''):
+            return
+        elif act in ('s', 'si', 'y', 'yes'):
+            if plan['OkCount'] == 0:
+                print_color("\n  Nessun file da rinominare.", YELLOW)
+                wait_enter()
+                return
+
+            done = 0
+            done_sidecars = 0
+            errors = 0
+            undo_items = []
+            for row in plan['Rows']:
+                if row['Status'] != 'OK':
+                    continue
+                try:
+                    if safe_rename_file(row['OldFull'], row['NewFull']):
+                        done += 1
+                        undo_items.append({
+                            'OldRel': get_relative_path_from_root(cfg['SourceDir'], row['OldFull']),
+                            'NewRel': get_relative_path_from_root(cfg['SourceDir'], row['NewFull']),
+                        })
+                        for sc in row['Sidecars']:
+                            try:
+                                if safe_rename_file(sc['OldFull'], sc['NewFull']):
+                                    done_sidecars += 1
+                                    undo_items.append({
+                                        'OldRel': get_relative_path_from_root(cfg['SourceDir'], sc['OldFull']),
+                                        'NewRel': get_relative_path_from_root(cfg['SourceDir'], sc['NewFull']),
+                                    })
+                            except Exception:
+                                errors += 1
+                    else:
+                        errors += 1
+                except Exception:
+                    errors += 1
+
+            if undo_items:
+                batches = read_rename_undo_batches()
+                batches.append({
+                    'Timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                    'Head': head,
+                    'Tail': tail,
+                    'Items': undo_items,
+                })
+                write_rename_undo_batches(batches)
+
+            cfg['RenameHead'] = head
+            cfg['RenameTail'] = tail
+            cfg['RenameDayCutoffHour'] = cutoff
+            save_config()
+
+            print_color(f"\n  Completato! Rinominati: {done} file (+ {done_sidecars} sidecar)  |  Errori: {errors}", YELLOW if errors > 0 else GREEN)
+            print_color(f"  Undo disponibile dal menu [14] -> [U] (salvato in {RENAME_UNDO_FILENAME}).", GRAY)
+            wait_enter()
+            return
+
 def show_settings_menu():
     while True:
         clear_screen()
@@ -3242,6 +3904,7 @@ def show_main_menu():
         write_box_line("  CARTELLA E ANALISI", color=CYAN)
         write_box_line("   [1] Scegli cartella sorgente (trascina o premi Invio per sfogliare)")
         write_box_line("   [2] Analizza cartella (elenco video, foto e libreria audio)")
+        write_box_line("   [14] Rinomina file in massa (prefisso/suffisso, data auto, undo)")
 
         write_box_line("  VIDEO (HEVC + VMAF + LUT)", color=CYAN)
         write_box_line("   [3] Comprimi VIDEO (solo compressione)")
@@ -3280,6 +3943,8 @@ def show_main_menu():
             start_batch('master')
         elif c == '13':
             select_lut()
+        elif c == '14':
+            show_bulk_rename()
         elif c == '6':
             show_settings_menu()
         elif c == '7':
