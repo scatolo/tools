@@ -170,7 +170,7 @@ Recommended workflow when using the tool on a new camera:
 | **4** | Compresses, measures VMAF, and automatically retries sub-threshold files. | Standard mode. Displays a dynamic progress bar. Existing outputs are verified, not re-encoded. |
 | **5** | Measures VMAF on already existing outputs. | Useful to check files produced earlier or with different settings. |
 | **11** | Quality test on a video clip or snippet across multiple CQ/CRF values. | Compares size, savings %, bitrate, and VMAF in a benchmark table without writing to `out`. If a 3D LUT is active, it applies the LUT to both output and VMAF reference. |
-| **12** | **Colored Master** (high-quality LUT export). | Exports color-graded clips to `<source>\colored` (`MasterQsvQuality` / `MasterNvencCq` / `MasterX265Crf`, default `16`/`16`/`14`), never discarding outputs larger than the Log source. |
+| **12** | **Colored Master** (high-quality LUT export). | Exports color-graded clips to `<source>\colored` (`MasterQsvQuality` / `MasterNvencCq` / `MasterX265Crf`, default `16`/`16`/`14`), never discarding outputs larger than the Log source. Press `[v]` at the confirmation prompt to toggle VMAF verification on/off. |
 | **13** | Manage **3D LUTs** (`.cube` / `.3dl`). | Scans `luts\` beside the script and the source folder, lets you pick a `.cube` (e.g. DJI D-Log M → Rec.709), and toggles LUT processing globally. |
 | **6** | Settings menu. | See [Section 5](#5-settings-and-configuration-file). |
 | **7** | Compresses JPEG photos, then runs SSIM + metadata checks + retry. | Automatically skips photos already compressed below or equal to target quality. |
@@ -201,6 +201,7 @@ Before every batch, the script displays a summary (file count, encoder, quality 
 | `T` | 3D LUT (`.cube`) | OFF | ON / OFF | Opens the LUT manager (`[13]`) to toggle or pick a `.cube`/`.3dl` file |
 | `U` | LUT Interpolation | `tetrahedral` | tetrahedral / trilinear / pyramid / prism / nearest | `tetrahedral` is recommended for 10-bit grading without gradient banding |
 | `V` | Master LUT Quality | QSV 16 / NVENC 16 / x265 14 | 10–24 | Quality used by `[12] Colored Master` in `colored\` |
+| `W` | Master VMAF Verify | YES | YES/NO | Enables or disables VMAF verification in `[12]` (also toggleable via `[v]` before starting the batch) |
 | `G` | Photo Quality (JPEG) | 90 | 50–98 | Starting quality for `magick -quality` |
 | `H` | Photo SSIM Threshold | 0.990 | 0.95–0.9999 | Below this, the photo is re-encoded at higher Q |
 | `I` | Progressive JPEG | YES | YES/NO | Slightly smaller files; streamable in web browsers |
@@ -265,6 +266,7 @@ Created alongside the script and updated whenever settings change. Can also be e
   "MasterNvencCq": 16,
   "MasterQsvQuality": 16,
   "MasterX265Crf": 14,
+  "MasterVerify": true,
   "OpusBitrate": 160,
   "OpusCover": true,
   "OpusExtensions": [".wav", ".flac"],
@@ -412,22 +414,24 @@ Option `[10]` converts **WAV** and **FLAC** files to **Opus** (Ogg container, `l
 - Already processed files in target folders (`out`, `colored`, `opus`, etc.) are **skipped** (unless `Overwrite` is enabled).
 - File names and extensions are preserved (for audio, extensions become `.opus`).
 
-### 8.2 CSV Logs
+### 8.2 Incremental CSV Logs & Automatic Resume
 
-Generated upon batch completion inside `out\`:
+Created inside the output folder (`out\`, `colored\`, `opus\`, etc.) and **appended row-by-row immediately after each file completes**:
 - `log_video_YYYYMMDD_HHMMSS.csv`
 - `log_photo_YYYYMMDD_HHMMSS.csv`
 - `log_audio_YYYYMMDD_HHMMSS.csv`
+
+If a batch is interrupted (`Ctrl+C`, crash, or power loss), all already-completed files remain safely logged. On the next run with `Overwrite` disabled, Squeeze automatically reads previous logs in the output folder and skips repeating slow VMAF/SSIM/metadata verifications on unchanged outputs (as well as re-encoding files previously discarded as `SALTATO: output piu grande` at the same target quality). The pre-batch box shows how many files will be resumed from logs, and pressing **`r`** at the confirmation prompt ignores previous logs to re-run from scratch.
 
 ### 8.3 Status Codes
 
 | Status | Meaning | Action |
 |---|---|---|
-| `OK` | Above threshold (and photo metadata matches) | Done |
+| `OK` / `OK (da log)` | Above threshold (and photo metadata matches); `(da log)` indicates verification was resumed from a previous log | Done (press `r` at prompt to re-verify) |
 | `COMPRESSED (not verified)` | Processed in compression-only mode | Verify with `[5]`/`[8]` if needed |
-| `BELOW THRESHOLD` | Scored below threshold even after retries | Keep original or increase quality |
-| `CHECK METADATA` | Photo: tags missing compared to original | Keep original |
-| `SKIPPED: output larger` | Encoded file was larger than source; discarded | Source was already highly compressed |
+| `BELOW THRESHOLD` / `... (da log)` | Scored below threshold even after retries (or from previous log against current threshold) | Keep original or increase quality |
+| `CHECK METADATA` / `... (da log)` | Photo: tags missing compared to original | Keep original |
+| `SKIPPED: output larger` / `... (da log)` | Encoded file was larger than source; discarded | Source was already highly compressed |
 | `ALREADY COMPRESSED (Q~N)` | Photo estimated quality ≤ target quality | Lower quality setting in `G` to force |
 | `EXISTING` | Output file already exists (compression-only mode) | Enable `Overwrite` to re-encode |
 | `MISSING OUTPUT` | Verification mode: no corresponding output file | Compress the file first |

@@ -50,3 +50,7 @@ WAV/FLAC audio to Opus. No build, lint, test, or package manager in this repo.
 ## Git
 
 - Remote: `github.com:scatolo/tools` (`scatolo/tools`). Commit only when asked.
+- At the end of any meaningful editing session, provide ready-to-run `git add`,
+  `git commit`, and `git push` commands (staging only the relevant modified
+  files, excluding local artifacts like `squeeze.config.json`, `__pycache__/`,
+  or `luts/`).

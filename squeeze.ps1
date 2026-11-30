@@ -76,6 +76,7 @@ $script:Cfg = [ordered]@{
     MasterNvencCq       = 16            # qualita' NVENC per Master colorato (alta qualita')
     MasterQsvQuality    = 16            # qualita' QSV per Master colorato (alta qualita')
     MasterX265Crf       = 14            # CRF x265 per Master colorato (alta qualita')
+    MasterVerify        = $true         # verifica VMAF automatica anche nella modalita' [12] Master colorato
     AudioFormat         = 'opus'        # opus (focus principale) | m4a | aac | mp3
     OpusBitrate         = 160           # kb/s per la conversione audio (default 160 per Opus, 192 per M4A/AAC/MP3)
     AudioLayout         = 'mirror'      # mirror (struttura originale) | artist_album (Artista/Album/NN - Titolo)
@@ -108,6 +109,7 @@ function Import-Config {
     if ([string]::IsNullOrWhiteSpace("$($script:Cfg.AudioFallbackAlbum)")) { $script:Cfg.AudioFallbackAlbum = 'Unknown' }
     $script:Cfg.DeleteOriginals = [bool]$script:Cfg.DeleteOriginals
     $script:Cfg.LutEnabled = [bool]$script:Cfg.LutEnabled
+    $script:Cfg.MasterVerify = [bool]$script:Cfg.MasterVerify
     if ($script:Cfg.LutInterp -notin @('tetrahedral', 'trilinear', 'pyramid', 'prism', 'nearest')) {
         $script:Cfg.LutInterp = 'tetrahedral'
     }
@@ -752,9 +754,14 @@ function Measure-Vmaf([string]$Dist, [string]$Ref, [int]$Sub, [double]$Duration 
             (Get-LutFilterChain -LutPath $LutPath -Info $Info -OutPixFmt $vmafPix -Fallback $true)
         )
         foreach ($refLut in $chains) {
-            $filter = "[1:v:0]${refLut}[ref];[0:v:0][ref]libvmaf=n_threads=${threads}:n_subsample=${Sub}"
-            $ffArgs = @('-hide_banner', '-nostats', '-i', $Dist, '-i', $Ref) +
-                      $durArg + @('-lavfi', $filter, '-an', '-sn', '-dn', '-f', 'null', '-')
+            if ($Sub -gt 1) {
+                # Sottocampiona prima di lut3d su entrambi i flussi: evita di calcolare la LUT sui frame saltati (2.5-4x piu' veloce)
+                $filter = "[0:v:0]framestep=${Sub},setpts=PTS-STARTPTS[dist];[1:v:0]framestep=${Sub},${refLut},setpts=PTS-STARTPTS[ref];[dist][ref]libvmaf=n_threads=${threads}:n_subsample=1"
+            } else {
+                $filter = "[1:v:0]${refLut}[ref];[0:v:0][ref]libvmaf=n_threads=${threads}:n_subsample=1"
+            }
+            $ffArgs = @('-hide_banner', '-nostats') + $durArg + @('-i', $Dist) + $durArg + @('-i', $Ref) +
+                      @('-lavfi', $filter, '-an', '-sn', '-dn', '-f', 'null', '-')
             $lines = & ffmpeg @ffArgs 2>&1 | ForEach-Object { "$_" }
             $m = $lines | Select-String 'VMAF score:\s*([\d\.,]+)'
             if ($m) {
@@ -786,19 +793,209 @@ function Measure-Vmaf([string]$Dist, [string]$Ref, [int]$Sub, [double]$Duration 
 }
 
 # ----------------------------------------------------------------------------
+#  LOG INCREMENTALE E RIPRESA DA LOG PRECEDENTI
+# ----------------------------------------------------------------------------
+function ConvertTo-InvariantDouble($Val) {
+    if ($null -eq $Val) { return $null }
+    $s = ("$Val").Trim()
+    if ([string]::IsNullOrWhiteSpace($s) -or $s -eq '-') { return $null }
+    $num = 0.0
+    if ([double]::TryParse($s.Replace(',', '.'), [Globalization.NumberStyles]::Float, $script:Inv, [ref]$num)) {
+        return $num
+    }
+    return $null
+}
+
+function Get-LogCacheKey([string]$RelPath) {
+    if ([string]::IsNullOrWhiteSpace($RelPath)) { return '' }
+    return $RelPath.Trim().Replace('\', '/').TrimStart('/').ToLowerInvariant()
+}
+
+function Test-MbMatch([double]$A, [double]$B) {
+    return ([math]::Abs($A - $B) -lt 0.051)
+}
+
+function Test-LogRowHasMetric($Row, [string]$Kind) {
+    if ($null -eq $Row) { return $false }
+    if ($Kind -eq 'video') {
+        return ($null -ne (ConvertTo-InvariantDouble $Row.VMAF))
+    }
+    if ($Kind -eq 'photo') {
+        $ssim = ConvertTo-InvariantDouble $Row.SSIM
+        $meta = ("$($Row.Meta)").Trim()
+        return ($null -ne $ssim -and -not [string]::IsNullOrWhiteSpace($meta) -and $meta -ne '-')
+    }
+    return $false
+}
+
+function Test-LogRowIsLargerSkip($Row) {
+    if ($null -eq $Row) { return $false }
+    return (("$($Row.Status)").Trim() -like 'SALTATO: output piu grande*')
+}
+
+function Import-BatchLogCache([string]$OutRoot, [string]$Kind) {
+    $cache = @{}
+    if ([string]::IsNullOrWhiteSpace($OutRoot) -or -not (Test-Path -LiteralPath $OutRoot)) { return $cache }
+    if ($Kind -notin @('video', 'photo')) { return $cache }
+
+    $pattern = "log_{0}_*.csv" -f $Kind
+    $logFiles = @(Get-ChildItem -LiteralPath $OutRoot -Filter $pattern -File -ErrorAction SilentlyContinue | Sort-Object Name)
+    foreach ($lf in $logFiles) {
+        try {
+            $rows = @(Import-Csv -LiteralPath $lf.FullName -Encoding UTF8)
+        } catch {
+            continue
+        }
+        foreach ($r in $rows) {
+            if ($null -eq $r) { continue }
+            $key = Get-LogCacheKey "$($r.File)"
+            if (-not $key) { continue }
+            $st = ("$($r.Status)").Trim()
+            if ((Test-LogRowHasMetric $r $Kind) -or (Test-LogRowIsLargerSkip $r)) {
+                $cache[$key] = $r
+            } elseif ($st -like 'COMPRESSO*' -or $st -like 'MASTER COLORATO*') {
+                # Una ricodifica successiva senza verifica invalida eventuali verifiche di versioni precedenti
+                if ($cache.ContainsKey($key)) { $cache.Remove($key) }
+            }
+        }
+    }
+    return $cache
+}
+
+function Write-BatchLogRow([string]$LogPath, $Row) {
+    if ([string]::IsNullOrWhiteSpace($LogPath) -or $null -eq $Row) { return }
+    try {
+        $Row | Export-Csv -LiteralPath $LogPath -NoTypeInformation -Encoding UTF8 -Append
+    } catch {
+        Write-Host ("   avviso: impossibile aggiornare il log CSV ({0})" -f $_.Exception.Message) -ForegroundColor DarkYellow
+    }
+}
+
+function Get-VideoTargetParams([string]$Mode, [string]$Enc) {
+    if ($Mode -eq 'master') {
+        if ($Enc -eq 'nvenc') { return [pscustomobject]@{ Q = [int]$script:Cfg.MasterNvencCq; QMin = 10; QStep = 2 } }
+        if ($Enc -eq 'qsv')   { return [pscustomobject]@{ Q = [int]$script:Cfg.MasterQsvQuality; QMin = 10; QStep = 2 } }
+        return [pscustomobject]@{ Q = [int]$script:Cfg.MasterX265Crf; QMin = 10; QStep = 2 }
+    }
+    if ($Enc -eq 'nvenc') { return [pscustomobject]@{ Q = [int]$script:Cfg.NvencCq; QMin = 14; QStep = 3 } }
+    if ($Enc -eq 'qsv')   { return [pscustomobject]@{ Q = [int]$script:Cfg.QsvQuality; QMin = 15; QStep = 3 } }
+    return [pscustomobject]@{ Q = [int]$script:Cfg.X265Crf; QMin = 12; QStep = 2 }
+}
+
+function Get-VideoLogCacheMatch {
+    param([IO.FileInfo]$File, [string]$Mode, [string]$Enc, [string]$SrcRoot, [string]$OutRoot, [hashtable]$LogCache)
+    if ($null -eq $LogCache -or $LogCache.Count -eq 0 -or $script:Cfg.Overwrite) { return $null }
+
+    $rel = $File.FullName.Substring($SrcRoot.Length).TrimStart('\', '/')
+    $key = Get-LogCacheKey $rel
+    if (-not $LogCache.ContainsKey($key)) { return $null }
+    $cached = $LogCache[$key]
+
+    $dst = Join-Path $OutRoot $rel
+    $exists = Test-Path -LiteralPath $dst
+    $inMB = [math]::Round($File.Length / 1MB, 1)
+    $cIn = ConvertTo-InvariantDouble $cached.InMB
+    if ($null -eq $cIn -or -not (Test-MbMatch $cIn $inMB)) { return $null }
+
+    $lutPath = Get-ActiveLutPath
+    $hasLut = -not [string]::IsNullOrWhiteSpace($lutPath)
+    $doVerify = ($Mode -in @('full', 'verify')) -or ($Mode -eq 'master' -and $script:HasVmaf -and [bool]$script:Cfg.MasterVerify)
+
+    if ($exists -and $doVerify -and (Test-LogRowHasMetric $cached 'video')) {
+        $outLen = (Get-Item -LiteralPath $dst).Length
+        $outMB = [math]::Round($outLen / 1MB, 1)
+        $cOut = ConvertTo-InvariantDouble $cached.OutMB
+        if ($null -ne $cOut -and (Test-MbMatch $cOut $outMB)) {
+            $vmaf = ConvertTo-InvariantDouble $cached.VMAF
+            $saved = if ($File.Length -gt 0) { [math]::Round((1 - $outLen / $File.Length) * 100, 0) } else { 0 }
+            $qVal = if (-not [string]::IsNullOrWhiteSpace("$($cached.Quality)")) { "$($cached.Quality)" } else { '-' }
+            $aVal = if (-not [string]::IsNullOrWhiteSpace("$($cached.Audio)")) { "$($cached.Audio)" } else { '-' }
+            $status = if ($vmaf -lt [double]$script:Cfg.VmafThreshold) { 'SOTTO SOGLIA (da log)' } else { 'OK (da log)' }
+            return [pscustomobject][ordered]@{
+                File = $rel; InMB = $inMB; OutMB = $outMB; Saved = $saved
+                Quality = $qVal; VMAF = [math]::Round($vmaf, 2); Audio = $aVal; Status = $status
+            }
+        }
+    }
+
+    if (-not $exists -and $Mode -in @('compress', 'full') -and -not $hasLut -and (Test-LogRowIsLargerSkip $cached)) {
+        $tp = Get-VideoTargetParams $Mode $Enc
+        $cQ = ConvertTo-InvariantDouble $cached.Quality
+        if ($null -ne $cQ -and [int]$cQ -eq $tp.Q) {
+            $aVal = if (-not [string]::IsNullOrWhiteSpace("$($cached.Audio)")) { "$($cached.Audio)" } else { '-' }
+            $vmaf = ConvertTo-InvariantDouble $cached.VMAF
+            return [pscustomobject][ordered]@{
+                File = $rel; InMB = $inMB; OutMB = $null; Saved = $null
+                Quality = [int]$cQ; VMAF = if ($null -ne $vmaf) { [math]::Round($vmaf, 2) } else { $null }
+                Audio = $aVal; Status = 'SALTATO: output piu grande (da log)'
+            }
+        }
+    }
+
+    return $null
+}
+
+function Get-PhotoLogCacheMatch {
+    param([IO.FileInfo]$File, [string]$Mode, [string]$SrcRoot, [string]$OutRoot, [hashtable]$LogCache)
+    if ($null -eq $LogCache -or $LogCache.Count -eq 0 -or $script:Cfg.Overwrite) { return $null }
+
+    $rel = $File.FullName.Substring($SrcRoot.Length).TrimStart('\', '/')
+    $key = Get-LogCacheKey $rel
+    if (-not $LogCache.ContainsKey($key)) { return $null }
+    $cached = $LogCache[$key]
+
+    $dst = Join-Path $OutRoot $rel
+    $exists = Test-Path -LiteralPath $dst
+    $inMB = [math]::Round($File.Length / 1MB, 1)
+    $cIn = ConvertTo-InvariantDouble $cached.InMB
+    if ($null -eq $cIn -or -not (Test-MbMatch $cIn $inMB)) { return $null }
+
+    if ($exists -and $Mode -in @('full', 'verify') -and $script:Cfg.PhotoVerify -and (Test-LogRowHasMetric $cached 'photo')) {
+        $outLen = (Get-Item -LiteralPath $dst).Length
+        $outMB = [math]::Round($outLen / 1MB, 1)
+        $cOut = ConvertTo-InvariantDouble $cached.OutMB
+        if ($null -ne $cOut -and (Test-MbMatch $cOut $outMB)) {
+            $ssim = ConvertTo-InvariantDouble $cached.SSIM
+            $metaTxt = ("$($cached.Meta)").Trim()
+            $saved = if ($File.Length -gt 0) { [math]::Round((1 - $outLen / $File.Length) * 100, 0) } else { 0 }
+            $qVal = if (-not [string]::IsNullOrWhiteSpace("$($cached.Quality)")) { "$($cached.Quality)" } else { '-' }
+            $status = if ($ssim -lt [double]$script:Cfg.PhotoSsim) { 'SOTTO SOGLIA (da log)' }
+                      elseif ($metaTxt -like 'MANCANO*')          { 'CONTROLLA METADATI (da log)' }
+                      else                                        { 'OK (da log)' }
+            return [pscustomobject][ordered]@{
+                File = $rel; InMB = $inMB; OutMB = $outMB; Saved = $saved
+                Quality = $qVal; SSIM = [math]::Round($ssim, 4); Meta = $metaTxt; Status = $status
+            }
+        }
+    }
+
+    if (-not $exists -and $Mode -eq 'full' -and (Test-LogRowIsLargerSkip $cached)) {
+        $cQ = ConvertTo-InvariantDouble $cached.Quality
+        if ($null -ne $cQ -and [int]$cQ -eq [int]$script:Cfg.PhotoQuality) {
+            $ssim = ConvertTo-InvariantDouble $cached.SSIM
+            $metaTxt = if (-not [string]::IsNullOrWhiteSpace("$($cached.Meta)")) { ("$($cached.Meta)").Trim() } else { '-' }
+            return [pscustomobject][ordered]@{
+                File = $rel; InMB = $inMB; OutMB = $null; Saved = $null
+                Quality = [int]$cQ; SSIM = if ($null -ne $ssim) { [math]::Round($ssim, 4) } else { $null }
+                Meta = $metaTxt; Status = 'SALTATO: output piu grande (da log)'
+            }
+        }
+    }
+
+    return $null
+}
+
+# ----------------------------------------------------------------------------
 #  LAVORO SU UN SINGOLO FILE
 #  Mode: compress | full (comprimi + verifica + retry) | verify | master (LUT HQ)
 # ----------------------------------------------------------------------------
 function Invoke-VideoJob {
-    param([IO.FileInfo]$File, [string]$Mode, [string]$Enc, [string]$SrcRoot, [string]$OutRoot)
+    param([IO.FileInfo]$File, [string]$Mode, [string]$Enc, [string]$SrcRoot, [string]$OutRoot, [hashtable]$LogCache = $null)
 
     $rel = $File.FullName.Substring($SrcRoot.Length).TrimStart('\', '/')
     $dst = Join-Path $OutRoot $rel
     $row = [ordered]@{ File = $rel; InMB = [math]::Round($File.Length / 1MB, 1); OutMB = $null
                        Saved = $null; Quality = '-'; VMAF = $null; Audio = '-'; Status = '' }
-
-    $info = Get-VideoInfo $File.FullName
-    if (-not $info) { $row.Status = 'ERRORE: nessun video'; return [pscustomobject]$row }
 
     $lutPath = Get-ActiveLutPath
     $hasLut = -not [string]::IsNullOrWhiteSpace($lutPath)
@@ -806,27 +1003,16 @@ function Invoke-VideoJob {
         $row.Status = 'ERRORE: nessuna LUT attiva'; return [pscustomobject]$row
     }
 
-    if ($Mode -eq 'master') {
-        if ($Enc -eq 'nvenc') {
-            $q = [int]$script:Cfg.MasterNvencCq; $qMin = 10; $qStep = 2
-        } elseif ($Enc -eq 'qsv') {
-            $q = [int]$script:Cfg.MasterQsvQuality; $qMin = 10; $qStep = 2
-        } else {
-            $q = [int]$script:Cfg.MasterX265Crf; $qMin = 10; $qStep = 2
-        }
-    } elseif ($Enc -eq 'nvenc') {
-        $q     = [int]$script:Cfg.NvencCq
-        $qMin  = 14
-        $qStep = 3
-    } elseif ($Enc -eq 'qsv') {
-        $q     = [int]$script:Cfg.QsvQuality
-        $qMin  = 15
-        $qStep = 3
-    } else {
-        $q     = [int]$script:Cfg.X265Crf
-        $qMin  = 12
-        $qStep = 2
+    $cachedRow = Get-VideoLogCacheMatch -File $File -Mode $Mode -Enc $Enc -SrcRoot $SrcRoot -OutRoot $OutRoot -LogCache $LogCache
+    if ($null -ne $cachedRow) {
+        return $cachedRow
     }
+
+    $info = Get-VideoInfo $File.FullName
+    if (-not $info) { $row.Status = 'ERRORE: nessun video'; return [pscustomobject]$row }
+
+    $tp = Get-VideoTargetParams $Mode $Enc
+    $q = $tp.Q; $qMin = $tp.QMin; $qStep = $tp.QStep
     $exists = Test-Path -LiteralPath $dst
     $encodedNow = $false
 
@@ -850,7 +1036,7 @@ function Invoke-VideoJob {
     }
 
     # --- verifica + eventuali retry ---
-    $doVerify = ($Mode -in @('full', 'verify')) -or ($Mode -eq 'master' -and $script:HasVmaf)
+    $doVerify = ($Mode -in @('full', 'verify')) -or ($Mode -eq 'master' -and $script:HasVmaf -and [bool]$script:Cfg.MasterVerify)
     if ($doVerify) {
         Write-Host '   verifica VMAF ...' -ForegroundColor DarkGray
         $v = Measure-Vmaf -Dist $dst -Ref $File.FullName -Sub $script:Cfg.VmafSubsample -LutPath $lutPath -Info $info
@@ -982,12 +1168,17 @@ function Test-PhotoMetadata([string]$Src, [string]$Dst) {
 }
 
 function Invoke-PhotoJob {
-    param([IO.FileInfo]$File, [string]$Mode, [string]$SrcRoot, [string]$OutRoot)
+    param([IO.FileInfo]$File, [string]$Mode, [string]$SrcRoot, [string]$OutRoot, [hashtable]$LogCache = $null)
 
     $rel = $File.FullName.Substring($SrcRoot.Length).TrimStart('\', '/')
     $dst = Join-Path $OutRoot $rel
     $row = [ordered]@{ File = $rel; InMB = [math]::Round($File.Length / 1MB, 1); OutMB = $null
                        Saved = $null; Quality = '-'; SSIM = $null; Meta = '-'; Status = '' }
+
+    $cachedRow = Get-PhotoLogCacheMatch -File $File -Mode $Mode -SrcRoot $SrcRoot -OutRoot $OutRoot -LogCache $LogCache
+    if ($null -ne $cachedRow) {
+        return $cachedRow
+    }
 
     $info = Get-PhotoInfo $File.FullName
     if (-not $info) { $row.Status = 'ERRORE: immagine non leggibile'; return [pscustomobject]$row }
@@ -2040,6 +2231,8 @@ function Start-Batch([string]$Mode, [string]$Kind = 'video') {
     $audioInfoMap = @{}
     $audioPlan = $null
     $askedFallbacks = $false
+    $useLogCache = $true
+    $logCache = @{}
 
     if ($isAudio) {
         Write-Host ("Analizzo {0} file audio..." -f $files.Count) -ForegroundColor DarkGray
@@ -2051,12 +2244,24 @@ function Start-Batch([string]$Mode, [string]$Kind = 'video') {
     while ($true) {
         $outRoot = if ($isAudio) { Get-OpusDir } elseif ($Mode -eq 'master') { Get-MasterOutDir } else { Get-OutDir }
         $totalMB = [math]::Round((($files | Measure-Object Length -Sum).Sum) / 1MB, 1)
+        $cacheHitCount = 0
 
         if ($isAudio) {
             $spec = Get-AudioFormatSpec $script:Cfg.AudioFormat
             $audioPlan = Plan-AudioOutputs -Files $files -InfoMap $audioInfoMap -SrcRoot $srcRoot -OutRoot $outRoot `
                 -Layout $script:Cfg.AudioLayout -FallbackArtist $script:Cfg.AudioFallbackArtist `
                 -FallbackAlbum $script:Cfg.AudioFallbackAlbum -Ext $spec.Ext -Overwrite ([bool]$script:Cfg.Overwrite)
+        } elseif (-not $script:Cfg.Overwrite) {
+            $logCache = Import-BatchLogCache -OutRoot $outRoot -Kind $Kind
+            if ($logCache.Count -gt 0) {
+                foreach ($f in $files) {
+                    $m = if ($isPhoto) { Get-PhotoLogCacheMatch -File $f -Mode $Mode -SrcRoot $srcRoot -OutRoot $outRoot -LogCache $logCache }
+                         else          { Get-VideoLogCacheMatch -File $f -Mode $Mode -Enc $enc -SrcRoot $srcRoot -OutRoot $outRoot -LogCache $logCache }
+                    if ($null -ne $m) { $cacheHitCount++ }
+                }
+            }
+        } else {
+            $logCache = @{}
         }
 
         Clear-Host
@@ -2119,7 +2324,15 @@ function Start-Batch([string]$Mode, [string]$Kind = 'video') {
                 }
                 Write-BoxLine -Text ("  Audio             : {0}" -f $aTxt) -Color Gray
             }
-            if ($Mode -in @('full', 'verify') -or ($Mode -eq 'master' -and $script:HasVmaf)) {
+            if ($Mode -eq 'master') {
+                if (-not $script:HasVmaf) {
+                    Write-BoxLine -Text "  Verifica VMAF     : NO (libvmaf non disponibile)" -Color Gray
+                } elseif ([bool]$script:Cfg.MasterVerify) {
+                    Write-BoxLine -Text ("  Verifica VMAF     : SI (soglia {0}, 1 frame ogni {1})" -f $script:Cfg.VmafThreshold, $script:Cfg.VmafSubsample) -Color Gray
+                } else {
+                    Write-BoxLine -Text "  Verifica VMAF     : NO (disattivata per Master [12])" -Color Yellow
+                }
+            } elseif ($Mode -in @('full', 'verify')) {
                 Write-BoxLine -Text ("  Soglia VMAF       : {0}" -f $script:Cfg.VmafThreshold) -Color Gray
             }
         }
@@ -2128,10 +2341,27 @@ function Start-Batch([string]$Mode, [string]$Kind = 'video') {
             $delCol = if ($script:Cfg.DeleteOriginals) { 'Yellow' } else { 'Gray' }
             Write-BoxLine -Text ("  Elimina originali : {0}" -f $delTxt) -Color $delCol
         }
+        if (-not $isAudio -and $cacheHitCount -gt 0) {
+            if ($useLogCache) {
+                Write-BoxLine -Text ("  Log precedenti    : {0} file gia' verificati/elaborati (verranno saltati)" -f $cacheHitCount) -Color Cyan
+            } else {
+                Write-BoxLine -Text ("  Log precedenti    : {0} file trovati ma IGNORATI (riesecuzione completa)" -f $cacheHitCount) -Color Yellow
+            }
+        }
         Write-BoxLine -Text ("  Output            : {0}" -f $outRoot) -Color White
+        $hasMasterVmafToggle = (-not $isAudio -and -not $isPhoto -and $Mode -eq 'master' -and $script:HasVmaf)
+        $hasLogCacheToggle = (-not $isAudio -and $cacheHitCount -gt 0)
         if ($isAudio) {
             Write-BoxSep
             Write-BoxLine -Text "  Premi [m] per scegliere formato (Opus/M4A/AAC/MP3), Artista/Album o elimina originali" -Color Yellow
+        } elseif ($hasMasterVmafToggle -or $hasLogCacheToggle) {
+            Write-BoxSep
+            if ($hasMasterVmafToggle) {
+                Write-BoxLine -Text "  Premi [v] per attivare/disattivare la verifica VMAF su Master [12]" -Color Yellow
+            }
+            if ($hasLogCacheToggle) {
+                Write-BoxLine -Text "  Premi [r] per attivare/disattivare il riutilizzo dei log precedenti" -Color Yellow
+            }
         }
         Write-BoxBottom
 
@@ -2160,6 +2390,24 @@ function Start-Batch([string]$Mode, [string]$Kind = 'video') {
                     -FallbackAlbum $script:Cfg.AudioFallbackAlbum -Ext $spec.Ext -Overwrite ([bool]$script:Cfg.Overwrite)
             }
             break
+        } elseif ($hasMasterVmafToggle -or $hasLogCacheToggle) {
+            $opts = New-Object System.Collections.Generic.List[string]
+            $opts.Add('s = avvia')
+            if ($hasMasterVmafToggle) { $opts.Add('v = attiva/disattiva VMAF') }
+            if ($hasLogCacheToggle)   { $opts.Add('r = ignora/usa log') }
+            $opts.Add('n = annulla')
+            $ans = Read-BoxPrompt ("Procedo? ({0}) [s]" -f ($opts -join ', '))
+            if ($hasMasterVmafToggle -and $ans -in @('v', 'V')) {
+                $script:Cfg.MasterVerify = -not [bool]$script:Cfg.MasterVerify
+                Save-Config
+                continue
+            }
+            if ($hasLogCacheToggle -and $ans -in @('r', 'R')) {
+                $useLogCache = -not $useLogCache
+                continue
+            }
+            if ($ans -and $ans -notmatch '^[sSyY]') { return }
+            break
         } else {
             $ans = Read-BoxPrompt "Procedo? (s/n) [s]"
             if ($ans -and $ans -notmatch '^[sSyY]') { return }
@@ -2169,54 +2417,78 @@ function Start-Batch([string]$Mode, [string]$Kind = 'video') {
 
     $outRoot = if ($isAudio) { Get-OpusDir } elseif ($Mode -eq 'master') { Get-MasterOutDir } else { Get-OutDir }
     New-Item -ItemType Directory -Force -Path $outRoot | Out-Null
+    $activeLogCache = if ($useLogCache -and -not $script:Cfg.Overwrite) { $logCache } else { $null }
+    $log = Join-Path $outRoot ("log_{0}_{1}.csv" -f $Kind, (Get-Date -Format 'yyyyMMdd_HHmmss'))
+    $loggedRows = 0
+    $batchCompleted = $false
     $results = New-Object System.Collections.Generic.List[object]
     $deletedCount = 0
     $notDeleted = New-Object System.Collections.Generic.List[string]
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $i = 0
 
-    if ($isAudio) {
-        foreach ($item in $audioPlan) {
-            $i++
-            $f = $item.File
-            Write-CenteredProgress -Current $i -Total $audioPlan.Count -FileName $f.Name
-            $r = Invoke-AudioJob -File $f -SrcRoot $srcRoot -OutRoot $outRoot -PlannedDst $item.Dst -Skip $item.Skip -SkipReason $item.Reason -AudioInfo $item.Info
-            if ($script:Cfg.DeleteOriginals -and -not $item.Skip -and $r.Status -eq 'OK' -and $item.Dst) {
-                if (Remove-SourceFile $f.FullName $item.Dst) {
-                    $deletedCount++
-                    $r.Status = "$($r.Status) (orig. eliminato)"
-                } else {
-                    [void]$notDeleted.Add($f.FullName)
+    try {
+        if ($isAudio) {
+            foreach ($item in $audioPlan) {
+                $i++
+                $f = $item.File
+                Write-CenteredProgress -Current $i -Total $audioPlan.Count -FileName $f.Name
+                $r = Invoke-AudioJob -File $f -SrcRoot $srcRoot -OutRoot $outRoot -PlannedDst $item.Dst -Skip $item.Skip -SkipReason $item.Reason -AudioInfo $item.Info
+                if ($script:Cfg.DeleteOriginals -and -not $item.Skip -and $r.Status -eq 'OK' -and $item.Dst) {
+                    if (Remove-SourceFile $f.FullName $item.Dst) {
+                        $deletedCount++
+                        $r.Status = "$($r.Status) (orig. eliminato)"
+                    } else {
+                        [void]$notDeleted.Add($f.FullName)
+                    }
                 }
+                $results.Add($r)
+                Write-BatchLogRow -LogPath $log -Row $r
+                $loggedRows++
+                $color = switch -Wildcard ($r.Status) { 'OK*' { 'Green' } 'ESISTENTE' { 'DarkGray' } 'GIA*' { 'DarkGray' } default { 'Yellow' } }
+                $mTxt = "fmt=$($r.Formato)  tags=$($r.Tags)  cover=$($r.Cover)"
+                Write-Host ("   -> {0}  {1} -> {2} MB  (-{3}%)  {4}" -f $r.Status, $r.InMB, $r.OutMB, $r.Saved, $mTxt) -ForegroundColor $color
             }
-            $results.Add($r)
-            $color = switch -Wildcard ($r.Status) { 'OK*' { 'Green' } 'ESISTENTE' { 'DarkGray' } 'GIA*' { 'DarkGray' } default { 'Yellow' } }
-            $mTxt = "fmt=$($r.Formato)  tags=$($r.Tags)  cover=$($r.Cover)"
-            Write-Host ("   -> {0}  {1} -> {2} MB  (-{3}%)  {4}" -f $r.Status, $r.InMB, $r.OutMB, $r.Saved, $mTxt) -ForegroundColor $color
+        } else {
+            foreach ($f in $files) {
+                $i++
+                $rel = $f.FullName.Substring($srcRoot.Length).TrimStart('\', '/')
+                $dst = Join-Path $outRoot $rel
+                Write-CenteredProgress -Current $i -Total $files.Count -FileName $f.Name
+                $r = if ($isPhoto) { Invoke-PhotoJob -File $f -Mode $Mode -SrcRoot $srcRoot -OutRoot $outRoot -LogCache $activeLogCache }
+                     else          { Invoke-VideoJob -File $f -Mode $Mode -Enc $enc -SrcRoot $srcRoot -OutRoot $outRoot -LogCache $activeLogCache }
+                if ($script:Cfg.DeleteOriginals -and $Mode -ne 'verify' -and $r.Status -in @('OK', 'COMPRESSO (non verificato)', 'MASTER COLORATO (non verificato)')) {
+                    if (Remove-SourceFile $f.FullName $dst) {
+                        $deletedCount++
+                        $r.Status = "$($r.Status) (orig. eliminato)"
+                    } else {
+                        [void]$notDeleted.Add($f.FullName)
+                    }
+                }
+                $results.Add($r)
+                Write-BatchLogRow -LogPath $log -Row $r
+                $loggedRows++
+                $color = switch -Wildcard ($r.Status) {
+                    'OK (da log)'       { 'DarkCyan' }
+                    'SALTATO* (da log)' { 'DarkGray' }
+                    'OK*'               { 'Green' }
+                    'COMPRESS*'         { 'Green' }
+                    'MASTER*'           { 'Green' }
+                    'ESISTENTE'         { 'DarkGray' }
+                    'GIA*'              { 'DarkGray' }
+                    default             { 'Yellow' }
+                }
+                $mTxt = if ($isPhoto) { "SSIM=$($r.SSIM)  meta=$($r.Meta)" } else { "VMAF=$($r.VMAF)" }
+                Write-Host ("   -> {0}  {1} -> {2} MB  (-{3}%)  {4}" -f $r.Status, $r.InMB, $r.OutMB, $r.Saved, $mTxt) -ForegroundColor $color
+            }
         }
-    } else {
-        foreach ($f in $files) {
-            $i++
-            $rel = $f.FullName.Substring($srcRoot.Length).TrimStart('\', '/')
-            $dst = Join-Path $outRoot $rel
-            Write-CenteredProgress -Current $i -Total $files.Count -FileName $f.Name
-            $r = if ($isPhoto) { Invoke-PhotoJob -File $f -Mode $Mode -SrcRoot $srcRoot -OutRoot $outRoot }
-                 else          { Invoke-VideoJob -File $f -Mode $Mode -Enc $enc -SrcRoot $srcRoot -OutRoot $outRoot }
-            if ($script:Cfg.DeleteOriginals -and $Mode -ne 'verify' -and $r.Status -in @('OK', 'COMPRESSO (non verificato)', 'MASTER COLORATO (non verificato)')) {
-                if (Remove-SourceFile $f.FullName $dst) {
-                    $deletedCount++
-                    $r.Status = "$($r.Status) (orig. eliminato)"
-                } else {
-                    [void]$notDeleted.Add($f.FullName)
-                }
-            }
-            $results.Add($r)
-            $color = switch -Wildcard ($r.Status) { 'OK*' { 'Green' } 'COMPRESS*' { 'Green' } 'MASTER*' { 'Green' } 'ESISTENTE' { 'DarkGray' } 'GIA*' { 'DarkGray' } default { 'Yellow' } }
-            $mTxt = if ($isPhoto) { "SSIM=$($r.SSIM)  meta=$($r.Meta)" } else { "VMAF=$($r.VMAF)" }
-            Write-Host ("   -> {0}  {1} -> {2} MB  (-{3}%)  {4}" -f $r.Status, $r.InMB, $r.OutMB, $r.Saved, $mTxt) -ForegroundColor $color
+        $batchCompleted = $true
+    } finally {
+        $sw.Stop()
+        if (-not $batchCompleted -and $loggedRows -gt 0) {
+            Write-Host ("`nElaborazione interrotta. Log parziale ({0} file) salvato in: {1}" -f $loggedRows, $log) -ForegroundColor Yellow
         }
     }
-    $sw.Stop()
 
     # --- riepilogo e log ---
     Write-Host ''
@@ -2255,9 +2527,14 @@ function Start-Batch([string]$Mode, [string]$Kind = 'video') {
         elseif ($isAudio) { Write-Host "Per gli errori: controlla il file sorgente con [2] o l'installazione di ffmpeg." -ForegroundColor Yellow }
         else          { Write-Host "Per i 'SOTTO SOGLIA': abbassa la qualita' numerica (es. 21) in [6] o tieni l'originale." -ForegroundColor Yellow }
     }
-    $log = Join-Path $outRoot ("log_{0}_{1}.csv" -f $Kind, (Get-Date -Format 'yyyyMMdd_HHmmss'))
-    $results | Export-Csv -LiteralPath $log -NoTypeInformation -Encoding UTF8
-    Write-Host "Log salvato: $log" -ForegroundColor DarkGray
+    if ($results.Count -gt 0 -and -not (Test-Path -LiteralPath $log)) {
+        try {
+            $results | Export-Csv -LiteralPath $log -NoTypeInformation -Encoding UTF8
+        } catch { }
+    }
+    if (Test-Path -LiteralPath $log) {
+        Write-Host "Log salvato: $log" -ForegroundColor DarkGray
+    }
     Wait-Enter
 }
 
@@ -2733,6 +3010,7 @@ function Show-SettingsMenu {
         Write-BoxLine -Text ("   [T] LUT 3D (.cube)        : {0}" -f $lutSummary) -Color $(if ($script:Cfg.LutEnabled) { 'Yellow' } else { 'White' })
         Write-BoxLine -Text ("   [U] Interpolazione LUT    : {0}  (tetrahedral | trilinear | pyramid | prism)" -f $script:Cfg.LutInterp) -Color White
         Write-BoxLine -Text ("   [V] Qualita' Master LUT   : QSV {0} | NVENC CQ {1} | x265 CRF {2}" -f $script:Cfg.MasterQsvQuality, $script:Cfg.MasterNvencCq, $script:Cfg.MasterX265Crf) -Color White
+        Write-BoxLine -Text ("   [W] Verifica VMAF Master  : {0}  (verifica qualita' nella voce [12])" -f (Format-OnOff $script:Cfg.MasterVerify)) -Color White
 
         Write-BoxLine -Text "  FOTO (JPEG)" -Color DarkCyan
         Write-BoxLine -Text ("   [G] Qualita' foto (JPEG)  : {0}  (90 archivio; piu' basso = piu' piccolo)" -f $script:Cfg.PhotoQuality) -Color White
@@ -2794,6 +3072,7 @@ function Show-SettingsMenu {
                 $script:Cfg.MasterNvencCq    = Read-IntRange 'Master LUT - Qualita NVENC CQ (10-24)' $script:Cfg.MasterNvencCq 10 24
                 $script:Cfg.MasterX265Crf    = Read-IntRange 'Master LUT - Qualita x265 CRF (10-24)' $script:Cfg.MasterX265Crf 10 24
             }
+            'W' { $script:Cfg.MasterVerify = -not [bool]$script:Cfg.MasterVerify }
             'A' { $script:Cfg.Recurse = -not $script:Cfg.Recurse }
             'B' { $script:Cfg.Overwrite = -not $script:Cfg.Overwrite }
             'M' { $script:Cfg.PreserveDates = -not $script:Cfg.PreserveDates }

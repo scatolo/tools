@@ -101,6 +101,7 @@ cfg = {
     'MasterNvencCq': 16,
     'MasterQsvQuality': 16,
     'MasterX265Crf': 14,
+    'MasterVerify': True,
     'AudioFormat': 'opus',
     'AudioLayout': 'mirror',
     'AudioOutDir': '',
@@ -138,6 +139,7 @@ def import_config():
         if cfg.get('AudioLayout') not in ('mirror', 'artist_album'):
             cfg['AudioLayout'] = 'mirror'
         cfg['LutEnabled'] = bool(cfg.get('LutEnabled', False))
+        cfg['MasterVerify'] = bool(cfg.get('MasterVerify', True))
         if cfg.get('LutInterp') not in ('tetrahedral', 'trilinear', 'pyramid', 'prism', 'nearest'):
             cfg['LutInterp'] = 'tetrahedral'
     except Exception:
@@ -740,9 +742,13 @@ def measure_vmaf(dist, ref, sub, duration=0, lut_path='', info=None):
             get_lut_filter_chain(lut_path, info, out_pix_fmt=vmaf_pix, fallback=True),
         ]
         for ref_lut in chains:
-            filter_str = f"[1:v:0]{ref_lut}[ref];[0:v:0][ref]libvmaf=n_threads={threads}:n_subsample={sub}"
-            ff_args = ['ffmpeg', '-hide_banner', '-nostats', '-i', dist, '-i', ref] + \
-                      dur_arg + ['-lavfi', filter_str, '-an', '-sn', '-dn', '-f', 'null', '-']
+            if sub > 1:
+                # Sottocampiona prima di lut3d su entrambi i flussi: evita di calcolare la LUT sui frame saltati (2.5-4x piu' veloce)
+                filter_str = f"[0:v:0]framestep={sub},setpts=PTS-STARTPTS[dist];[1:v:0]framestep={sub},{ref_lut},setpts=PTS-STARTPTS[ref];[dist][ref]libvmaf=n_threads={threads}:n_subsample=1"
+            else:
+                filter_str = f"[1:v:0]{ref_lut}[ref];[0:v:0][ref]libvmaf=n_threads={threads}:n_subsample=1"
+            ff_args = ['ffmpeg', '-hide_banner', '-nostats'] + dur_arg + ['-i', dist] + dur_arg + ['-i', ref] + \
+                      ['-lavfi', filter_str, '-an', '-sn', '-dn', '-f', 'null', '-']
             try:
                 res = subprocess.run(ff_args, capture_output=True, text=True)
                 m = re.search(r'VMAF score:\s*([\d\.,]+)', res.stdout + "\n" + res.stderr)
@@ -783,9 +789,221 @@ def measure_vmaf(dist, ref, sub, duration=0, lut_path='', info=None):
     return None
 
 # ----------------------------------------------------------------------------
+#  LOG INCREMENTALE E RIPRESA DA LOG PRECEDENTI
+# ----------------------------------------------------------------------------
+def parse_float_safe(val):
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s or s == '-':
+        return None
+    try:
+        return float(s.replace(',', '.'))
+    except ValueError:
+        return None
+
+def log_cache_key(rel_path):
+    if not rel_path:
+        return ''
+    return str(rel_path).strip().replace('\\', '/').lstrip('/').lower()
+
+def mb_match(a, b):
+    return abs(a - b) < 0.051
+
+def log_row_has_metric(row, kind):
+    if not row:
+        return False
+    if kind == 'video':
+        return parse_float_safe(row.get('VMAF')) is not None
+    if kind == 'photo':
+        ssim = parse_float_safe(row.get('SSIM'))
+        meta = str(row.get('Meta') or '').strip()
+        return ssim is not None and bool(meta) and meta != '-'
+    return False
+
+def log_row_is_larger_skip(row):
+    if not row:
+        return False
+    return str(row.get('Status') or '').strip().startswith('SALTATO: output piu grande')
+
+def load_batch_log_cache(out_root, kind):
+    cache = {}
+    if not out_root or not os.path.isdir(out_root) or kind not in ('video', 'photo'):
+        return cache
+    prefix = f"log_{kind}_"
+    try:
+        log_files = sorted(
+            f for f in os.listdir(out_root)
+            if f.startswith(prefix) and f.endswith('.csv') and os.path.isfile(os.path.join(out_root, f))
+        )
+    except Exception:
+        return cache
+    for fname in log_files:
+        fpath = os.path.join(out_root, fname)
+        try:
+            with open(fpath, 'r', encoding='utf-8-sig', newline='') as f:
+                reader = csv.DictReader(f)
+                for r in reader:
+                    if not r:
+                        continue
+                    key = log_cache_key(r.get('File'))
+                    if not key:
+                        continue
+                    st = str(r.get('Status') or '').strip()
+                    if log_row_has_metric(r, kind) or log_row_is_larger_skip(r):
+                        cache[key] = r
+                    elif st.startswith('COMPRESSO') or st.startswith('MASTER COLORATO'):
+                        cache.pop(key, None)
+        except Exception:
+            continue
+    return cache
+
+def append_batch_log_row(log_file, cols, row):
+    if not log_file or not cols or not row:
+        return False
+    try:
+        need_header = (not os.path.exists(log_file)) or os.path.getsize(log_file) == 0
+        with open(log_file, 'a', newline='', encoding='utf-8') as f:
+            writer = csv.DictWriter(f, fieldnames=cols, extrasaction='ignore')
+            if need_header:
+                writer.writeheader()
+            writer.writerow(row)
+        return True
+    except Exception as ex:
+        print_color(f"   avviso: impossibile aggiornare il log CSV ({ex})", YELLOW)
+        return False
+
+def get_video_target_params(mode, enc):
+    if mode == 'master':
+        if enc == 'nvenc':
+            return int(cfg['MasterNvencCq']), 10, 2
+        if enc == 'qsv':
+            return int(cfg['MasterQsvQuality']), 10, 2
+        return int(cfg['MasterX265Crf']), 10, 2
+    if enc == 'nvenc':
+        return int(cfg['NvencCq']), 14, 3
+    if enc == 'qsv':
+        return int(cfg['QsvQuality']), 15, 3
+    return int(cfg['X265Crf']), 12, 2
+
+def get_video_log_cache_match(file_path, mode, enc, src_root, out_root, log_cache):
+    if not log_cache or cfg['Overwrite']:
+        return None
+    src_str = str(file_path)
+    rel = src_str[len(src_root):].lstrip('/\\')
+    key = log_cache_key(rel)
+    cached = log_cache.get(key)
+    if not cached:
+        return None
+
+    dst = os.path.join(out_root, rel)
+    exists = os.path.exists(dst)
+    try:
+        f_size = os.path.getsize(src_str)
+    except OSError:
+        return None
+    in_mb = round(f_size / (1024 * 1024), 1)
+    c_in = parse_float_safe(cached.get('InMB'))
+    if c_in is None or not mb_match(c_in, in_mb):
+        return None
+
+    lut_path = get_active_lut_path() or ''
+    has_lut = bool(lut_path)
+    do_verify = (mode in ('full', 'verify')) or (mode == 'master' and has_vmaf and bool(cfg.get('MasterVerify', True)))
+
+    if exists and do_verify and log_row_has_metric(cached, 'video'):
+        try:
+            out_len = os.path.getsize(dst)
+        except OSError:
+            return None
+        out_mb = round(out_len / (1024 * 1024), 1)
+        c_out = parse_float_safe(cached.get('OutMB'))
+        if c_out is not None and mb_match(c_out, out_mb):
+            vmaf = parse_float_safe(cached.get('VMAF'))
+            saved = round((1 - out_len / f_size) * 100, 0) if f_size > 0 else 0
+            q_val = str(cached.get('Quality') or '').strip() or '-'
+            a_val = str(cached.get('Audio') or '').strip() or '-'
+            status = 'SOTTO SOGLIA (da log)' if vmaf < float(cfg['VmafThreshold']) else 'OK (da log)'
+            return {
+                'File': rel, 'InMB': in_mb, 'OutMB': out_mb, 'Saved': saved,
+                'Quality': q_val, 'VMAF': round(vmaf, 2), 'Audio': a_val, 'Status': status
+            }
+
+    if not exists and mode in ('compress', 'full') and not has_lut and log_row_is_larger_skip(cached):
+        q, _, _ = get_video_target_params(mode, enc)
+        c_q = parse_float_safe(cached.get('Quality'))
+        if c_q is not None and int(c_q) == q:
+            a_val = str(cached.get('Audio') or '').strip() or '-'
+            vmaf = parse_float_safe(cached.get('VMAF'))
+            return {
+                'File': rel, 'InMB': in_mb, 'OutMB': None, 'Saved': None,
+                'Quality': int(c_q), 'VMAF': round(vmaf, 2) if vmaf is not None else None,
+                'Audio': a_val, 'Status': 'SALTATO: output piu grande (da log)'
+            }
+
+    return None
+
+def get_photo_log_cache_match(file_path, mode, src_root, out_root, log_cache):
+    if not log_cache or cfg['Overwrite']:
+        return None
+    src_str = str(file_path)
+    rel = src_str[len(src_root):].lstrip('/\\')
+    key = log_cache_key(rel)
+    cached = log_cache.get(key)
+    if not cached:
+        return None
+
+    dst = os.path.join(out_root, rel)
+    exists = os.path.exists(dst)
+    try:
+        f_size = os.path.getsize(src_str)
+    except OSError:
+        return None
+    in_mb = round(f_size / (1024 * 1024), 1)
+    c_in = parse_float_safe(cached.get('InMB'))
+    if c_in is None or not mb_match(c_in, in_mb):
+        return None
+
+    if exists and mode in ('full', 'verify') and cfg['PhotoVerify'] and log_row_has_metric(cached, 'photo'):
+        try:
+            out_len = os.path.getsize(dst)
+        except OSError:
+            return None
+        out_mb = round(out_len / (1024 * 1024), 1)
+        c_out = parse_float_safe(cached.get('OutMB'))
+        if c_out is not None and mb_match(c_out, out_mb):
+            ssim = parse_float_safe(cached.get('SSIM'))
+            meta_txt = str(cached.get('Meta') or '').strip()
+            saved = round((1 - out_len / f_size) * 100, 0) if f_size > 0 else 0
+            q_val = str(cached.get('Quality') or '').strip() or '-'
+            if ssim < float(cfg['PhotoSsim']):
+                status = 'SOTTO SOGLIA (da log)'
+            elif meta_txt.startswith('MANCANO'):
+                status = 'CONTROLLA METADATI (da log)'
+            else:
+                status = 'OK (da log)'
+            return {
+                'File': rel, 'InMB': in_mb, 'OutMB': out_mb, 'Saved': saved,
+                'Quality': q_val, 'SSIM': round(ssim, 4), 'Meta': meta_txt, 'Status': status
+            }
+
+    if not exists and mode == 'full' and log_row_is_larger_skip(cached):
+        c_q = parse_float_safe(cached.get('Quality'))
+        if c_q is not None and int(c_q) == int(cfg['PhotoQuality']):
+            ssim = parse_float_safe(cached.get('SSIM'))
+            meta_txt = str(cached.get('Meta') or '').strip() or '-'
+            return {
+                'File': rel, 'InMB': in_mb, 'OutMB': None, 'Saved': None,
+                'Quality': int(c_q), 'SSIM': round(ssim, 4) if ssim is not None else None,
+                'Meta': meta_txt, 'Status': 'SALTATO: output piu grande (da log)'
+            }
+
+    return None
+
+# ----------------------------------------------------------------------------
 #  LAVORO SU UN SINGOLO FILE
 # ----------------------------------------------------------------------------
-def invoke_video_job(file_path, mode, enc, src_root, out_root):
+def invoke_video_job(file_path, mode, enc, src_root, out_root, log_cache=None):
     src_str = str(file_path)
     rel = src_str[len(src_root):].lstrip('/\\')
     dst = os.path.join(out_root, rel)
@@ -795,36 +1013,22 @@ def invoke_video_job(file_path, mode, enc, src_root, out_root):
     row = {'File': rel, 'InMB': round(f_size / (1024*1024), 1), 'OutMB': None,
            'Saved': None, 'Quality': '-', 'VMAF': None, 'Audio': '-', 'Status': ''}
 
-    info = get_video_info(src_str)
-    if not info:
-        row['Status'] = 'ERRORE: nessun video'
-        return row
-
     lut_path = get_active_lut_path() or ''
     has_lut = bool(lut_path)
     if mode == 'master' and not has_lut:
         row['Status'] = 'ERRORE: nessuna LUT attiva'
         return row
 
-    if mode == 'master':
-        if enc == 'nvenc':
-            q = int(cfg['MasterNvencCq']); q_min = 10; q_step = 2
-        elif enc == 'qsv':
-            q = int(cfg['MasterQsvQuality']); q_min = 10; q_step = 2
-        else:
-            q = int(cfg['MasterX265Crf']); q_min = 10; q_step = 2
-    elif enc == 'nvenc':
-        q = int(cfg['NvencCq'])
-        q_min = 14
-        q_step = 3
-    elif enc == 'qsv':
-        q = int(cfg['QsvQuality'])
-        q_min = 15
-        q_step = 3
-    else:
-        q = int(cfg['X265Crf'])
-        q_min = 12
-        q_step = 2
+    cached_row = get_video_log_cache_match(file_path, mode, enc, src_root, out_root, log_cache)
+    if cached_row is not None:
+        return cached_row
+
+    info = get_video_info(src_str)
+    if not info:
+        row['Status'] = 'ERRORE: nessun video'
+        return row
+
+    q, q_min, q_step = get_video_target_params(mode, enc)
 
     exists = os.path.exists(dst)
     encoded_now = False
@@ -851,7 +1055,7 @@ def invoke_video_job(file_path, mode, enc, src_root, out_root):
         row['Quality'] = q
         row['Audio'] = f"AAC {cfg['AacBitrate']}k" if test_audio_to_aac(info) else 'copia'
 
-    do_verify = (mode in ['full', 'verify']) or (mode == 'master' and has_vmaf)
+    do_verify = (mode in ['full', 'verify']) or (mode == 'master' and has_vmaf and bool(cfg.get('MasterVerify', True)))
     if do_verify:
         print_color('   verifica VMAF ...', GRAY)
         v = measure_vmaf(dst, src_str, cfg['VmafSubsample'], lut_path=lut_path, info=info)
@@ -1004,7 +1208,7 @@ def test_photo_metadata(src, dst):
         txt = f"MANCANO {miss}/{total}"
     return {'Missing': miss, 'Total': total, 'Text': txt}
 
-def invoke_photo_job(file_path, mode, src_root, out_root):
+def invoke_photo_job(file_path, mode, src_root, out_root, log_cache=None):
     src_str = str(file_path)
     rel = src_str[len(src_root):].lstrip('/\\')
     dst = os.path.join(out_root, rel)
@@ -1013,6 +1217,10 @@ def invoke_photo_job(file_path, mode, src_root, out_root):
     f_size = f_stat.st_size
     row = {'File': rel, 'InMB': round(f_size / (1024*1024), 1), 'OutMB': None,
            'Saved': None, 'Quality': '-', 'SSIM': None, 'Meta': '-', 'Status': ''}
+
+    cached_row = get_photo_log_cache_match(file_path, mode, src_root, out_root, log_cache)
+    if cached_row is not None:
+        return cached_row
 
     info = get_photo_info(src_str)
     if not info:
@@ -1997,6 +2205,8 @@ def start_batch(mode, kind='video'):
     audio_infos = []
     audio_plan = []
     fallbacks_asked = False
+    use_log_cache = True
+    log_cache = {}
     if is_audio:
         pad = get_box_pad(BOX_WIDTH)
         print_color(f"\n{pad}Analisi tag e flussi di {len(files)} file audio in corso...", GRAY)
@@ -2005,10 +2215,21 @@ def start_batch(mode, kind='video'):
     while True:
         out_root = get_opus_dir() if is_audio else (get_master_out_dir() if mode == 'master' else get_out_dir())
         audio_spec = get_audio_format_spec(cfg['AudioFormat']) if is_audio else None
+        cache_hit_count = 0
         if is_audio:
             fb_artist = cfg.get('AudioFallbackArtist') or 'Unknown'
             fb_album = cfg.get('AudioFallbackAlbum') or 'Unknown'
             audio_plan = plan_audio_outputs(audio_infos, src_root, out_root, cfg['AudioLayout'], fb_artist, fb_album, audio_spec['Ext'], cfg['Overwrite'])
+        elif not cfg['Overwrite']:
+            log_cache = load_batch_log_cache(out_root, kind)
+            if log_cache:
+                for f in files:
+                    m = (get_photo_log_cache_match(f, mode, src_root, out_root, log_cache)
+                         if is_photo else get_video_log_cache_match(f, mode, enc, src_root, out_root, log_cache))
+                    if m is not None:
+                        cache_hit_count += 1
+        else:
+            log_cache = {}
 
         clear_screen()
         write_box_top()
@@ -2066,13 +2287,33 @@ def start_batch(mode, kind='video'):
                 elif cfg['AudioMode'] == 'aac': a_txt = f"AAC {cfg['AacBitrate']}k"
                 else: a_txt = f"auto (PCM -> AAC {cfg['AacBitrate']}k, altri in copia)"
                 write_box_line(f"  Audio             : {a_txt}", color=GRAY)
-            if mode in ('full', 'verify') or (mode == 'master' and has_vmaf):
+            if mode == 'master':
+                if not has_vmaf:
+                    write_box_line("  Verifica VMAF     : NO (libvmaf non disponibile)", color=GRAY)
+                elif bool(cfg.get('MasterVerify', True)):
+                    write_box_line(f"  Verifica VMAF     : SI (soglia {cfg['VmafThreshold']}, 1 frame ogni {cfg['VmafSubsample']})", color=GRAY)
+                else:
+                    write_box_line("  Verifica VMAF     : NO (disattivata per Master [12])", color=YELLOW)
+            elif mode in ('full', 'verify'):
                 write_box_line(f"  Soglia VMAF       : {cfg['VmafThreshold']}", color=GRAY)
 
         del_col = YELLOW if cfg['DeleteOriginals'] else GRAY
         del_txt = 'SI (elimina sorgente dopo conversione OK)' if cfg['DeleteOriginals'] else 'NO (mantieni sorgenti)'
         write_box_line(f"  Elimina originali : {del_txt}", color=del_col)
+        if not is_audio and cache_hit_count > 0:
+            if use_log_cache:
+                write_box_line(f"  Log precedenti    : {cache_hit_count} file gia' verificati/elaborati (verranno saltati)", color=CYAN)
+            else:
+                write_box_line(f"  Log precedenti    : {cache_hit_count} file trovati ma IGNORATI (riesecuzione completa)", color=YELLOW)
         write_box_line(f"  Output            : {out_root}")
+        has_master_vmaf_toggle = (not is_photo and not is_audio and mode == 'master' and has_vmaf)
+        has_log_cache_toggle = (not is_audio and cache_hit_count > 0)
+        if has_master_vmaf_toggle or has_log_cache_toggle:
+            write_box_sep()
+            if has_master_vmaf_toggle:
+                write_box_line("  Premi [v] per attivare/disattivare la verifica VMAF su Master [12]", color=YELLOW)
+            if has_log_cache_toggle:
+                write_box_line("  Premi [r] per attivare/disattivare il riutilizzo dei log precedenti", color=YELLOW)
         write_box_bottom()
 
         if is_audio:
@@ -2096,6 +2337,24 @@ def start_batch(mode, kind='video'):
                 save_config()
                 audio_plan = plan_audio_outputs(audio_infos, src_root, out_root, cfg['AudioLayout'], fb_artist, fb_album, audio_spec['Ext'], cfg['Overwrite'])
             break
+        elif has_master_vmaf_toggle or has_log_cache_toggle:
+            opts = ['s = avvia']
+            if has_master_vmaf_toggle:
+                opts.append('v = attiva/disattiva VMAF')
+            if has_log_cache_toggle:
+                opts.append('r = ignora/usa log')
+            opts.append('n = annulla')
+            ans = read_box_prompt(f"Procedo? ({', '.join(opts)}) [s]")
+            if has_master_vmaf_toggle and ans.lower() == 'v':
+                cfg['MasterVerify'] = not bool(cfg.get('MasterVerify', True))
+                save_config()
+                continue
+            if has_log_cache_toggle and ans.lower() == 'r':
+                use_log_cache = not use_log_cache
+                continue
+            if ans and not ans.lower().startswith(('s', 'y')):
+                return
+            break
         else:
             ans = read_box_prompt("Procedo? (s/n) [s]")
             if ans and not ans.lower().startswith(('s', 'y')):
@@ -2103,68 +2362,83 @@ def start_batch(mode, kind='video'):
             break
 
     os.makedirs(out_root, exist_ok=True)
-    results = []
-    deleted_count = 0
-    not_deleted = 0
-    start_t = time.time()
-
-    total_items = len(audio_plan) if is_audio else len(files)
-    for idx in range(total_items):
-        if is_audio:
-            item = audio_plan[idx]
-            a_info = item['Info']
-            a_dst = item['Dst']
-            f = a_info['Path']
-            write_centered_progress(current=idx + 1, total=total_items, file_name=f.name)
-            r = invoke_audio_job(f, src_root, out_root, dst_path=a_dst, info=a_info, skip=item.get('Skip', False), skip_reason=item.get('Reason', ''))
-        else:
-            f = files[idx]
-            write_centered_progress(current=idx + 1, total=total_items, file_name=f.name)
-            if is_photo:
-                r = invoke_photo_job(f, mode, src_root, out_root)
-            else:
-                r = invoke_video_job(f, mode, enc, src_root, out_root)
-
-        if mode != 'verify' and cfg['DeleteOriginals']:
-            if r['Status'] in ('OK', 'COMPRESSO (non verificato)', 'MASTER COLORATO (non verificato)'):
-                src_to_del = r[' _SrcPath'] if ' _SrcPath' in r else r.get('_SrcPath', str(f))
-                dst_created = r.get('_DstPath') or os.path.join(out_root, str(f)[len(src_root):].lstrip('/\\'))
-                if remove_source_file(src_to_del, dst_created):
-                    deleted_count += 1
-                    r['Status'] = f"{r['Status']} (orig. eliminato)"
-                else:
-                    not_deleted += 1
-            else:
-                not_deleted += 1
-
-        r.pop('_SrcPath', None)
-        r.pop('_DstPath', None)
-        results.append(r)
-
-        st = r['Status']
-        if 'OK' in st or 'COMPRESS' in st or 'MASTER' in st: color = GREEN
-        elif 'ESISTENTE' in st or 'GIA' in st: color = GRAY
-        else: color = YELLOW
-
-        if is_photo: m_txt = f"SSIM={r['SSIM']}  meta={r['Meta']}"
-        elif is_audio: m_txt = f"fmt={r['Formato']}  tags={r['Tags']}  cover={r['Cover']}"
-        else: m_txt = f"VMAF={r['VMAF']}"
-        print_color(f"   -> {r['Status']}  {r['InMB']} -> {r['OutMB']} MB  (-{r['Saved']}%)  {m_txt}", color)
-
-    elapsed = time.time() - start_t
-
-    print()
-    write_box_top()
-    write_box_line("R I E P I L O G O   E L A B O R A Z I O N E", align="Center", color=CYAN)
-    write_box_bottom()
-    print()
     if is_photo:
         cols = ['File', 'InMB', 'OutMB', 'Saved', 'Quality', 'SSIM', 'Meta', 'Status']
     elif is_audio:
         cols = ['File', 'InMB', 'OutMB', 'Saved', 'Formato', 'Bitrate', 'Tags', 'Cover', 'Status']
     else:
         cols = ['File', 'InMB', 'OutMB', 'Saved', 'Quality', 'VMAF', 'Audio', 'Status']
-    print(format_table(results, cols))
+
+    active_log_cache = log_cache if (use_log_cache and not cfg['Overwrite']) else None
+    log_file = os.path.join(out_root, f"log_{kind}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv")
+    logged_rows = 0
+    interrupted = False
+    results = []
+    deleted_count = 0
+    not_deleted = 0
+    start_t = time.time()
+
+    total_items = len(audio_plan) if is_audio else len(files)
+    try:
+        for idx in range(total_items):
+            if is_audio:
+                item = audio_plan[idx]
+                a_info = item['Info']
+                a_dst = item['Dst']
+                f = a_info['Path']
+                write_centered_progress(current=idx + 1, total=total_items, file_name=f.name)
+                r = invoke_audio_job(f, src_root, out_root, dst_path=a_dst, info=a_info, skip=item.get('Skip', False), skip_reason=item.get('Reason', ''))
+            else:
+                f = files[idx]
+                write_centered_progress(current=idx + 1, total=total_items, file_name=f.name)
+                if is_photo:
+                    r = invoke_photo_job(f, mode, src_root, out_root, log_cache=active_log_cache)
+                else:
+                    r = invoke_video_job(f, mode, enc, src_root, out_root, log_cache=active_log_cache)
+
+            if mode != 'verify' and cfg['DeleteOriginals']:
+                if r['Status'] in ('OK', 'COMPRESSO (non verificato)', 'MASTER COLORATO (non verificato)'):
+                    src_to_del = r[' _SrcPath'] if ' _SrcPath' in r else r.get('_SrcPath', str(f))
+                    dst_created = r.get('_DstPath') or os.path.join(out_root, str(f)[len(src_root):].lstrip('/\\'))
+                    if remove_source_file(src_to_del, dst_created):
+                        deleted_count += 1
+                        r['Status'] = f"{r['Status']} (orig. eliminato)"
+                    else:
+                        not_deleted += 1
+                else:
+                    not_deleted += 1
+
+            r.pop('_SrcPath', None)
+            r.pop('_DstPath', None)
+            results.append(r)
+            if append_batch_log_row(log_file, cols, r):
+                logged_rows += 1
+
+            st = r['Status']
+            if st == 'OK (da log)': color = CYAN
+            elif st.startswith('SALTATO') and '(da log)' in st: color = GRAY
+            elif 'OK' in st or 'COMPRESS' in st or 'MASTER' in st: color = GREEN
+            elif 'ESISTENTE' in st or 'GIA' in st: color = GRAY
+            else: color = YELLOW
+
+            if is_photo: m_txt = f"SSIM={r['SSIM']}  meta={r['Meta']}"
+            elif is_audio: m_txt = f"fmt={r['Formato']}  tags={r['Tags']}  cover={r['Cover']}"
+            else: m_txt = f"VMAF={r['VMAF']}"
+            print_color(f"   -> {r['Status']}  {r['InMB']} -> {r['OutMB']} MB  (-{r['Saved']}%)  {m_txt}", color)
+    except KeyboardInterrupt:
+        interrupted = True
+        print_color(f"\nElaborazione interrotta dall'utente ({logged_rows}/{total_items} file completati).", YELLOW)
+
+    elapsed = time.time() - start_t
+
+    print()
+    write_box_top()
+    title_txt = "R I E P I L O G O   P A R Z I A L E" if interrupted else "R I E P I L O G O   E L A B O R A Z I O N E"
+    write_box_line(title_txt, align="Center", color=YELLOW if interrupted else CYAN)
+    write_box_bottom()
+    print()
+    if results:
+        print(format_table(results, cols))
 
     done = [r for r in results if r['OutMB'] is not None]
     if done:
@@ -2191,15 +2465,17 @@ def start_batch(mode, kind='video'):
         else:
             print_color("Per i 'SOTTO SOGLIA': abbassa la qualita' numerica (es. 21) in [6] o tieni l'originale.", YELLOW)
 
-    log_file = os.path.join(out_root, f"log_{kind}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv")
-    try:
-        with open(log_file, 'w', newline='', encoding='utf-8') as f:
-            writer = csv.DictWriter(f, fieldnames=cols)
-            writer.writeheader()
-            writer.writerows(results)
-        print_color(f"Log salvato: {log_file}", GRAY)
-    except Exception:
-        pass
+    if results and not os.path.exists(log_file):
+        try:
+            with open(log_file, 'w', newline='', encoding='utf-8') as f:
+                writer = csv.DictWriter(f, fieldnames=cols, extrasaction='ignore')
+                writer.writeheader()
+                writer.writerows(results)
+        except Exception:
+            pass
+    if os.path.exists(log_file):
+        lbl = "Log parziale salvato" if interrupted else "Log salvato"
+        print_color(f"{lbl}: {log_file}", YELLOW if interrupted else GRAY)
     wait_enter()
 
 def show_scan():
@@ -2701,6 +2977,7 @@ def show_settings_menu():
         write_box_line(f"   [T] LUT 3D (.cube)        : {lut_sum}", color=YELLOW if cfg['LutEnabled'] else RESET)
         write_box_line(f"   [U] Interpolazione LUT    : {cfg['LutInterp']}  (tetrahedral | trilinear | pyramid | prism)")
         write_box_line(f"   [V] Qualita' Master LUT   : QSV {cfg['MasterQsvQuality']} | NVENC CQ {cfg['MasterNvencCq']} | x265 CRF {cfg['MasterX265Crf']}")
+        write_box_line(f"   [W] Verifica VMAF Master  : {format_on_off(cfg['MasterVerify'])}  (verifica qualita' nella voce [12])")
 
         write_box_line("  FOTO (JPEG)", color=CYAN)
         write_box_line(f"   [G] Qualita' foto (JPEG)  : {cfg['PhotoQuality']}  (90 archivio; piu' basso = piu' piccolo)")
@@ -2769,6 +3046,8 @@ def show_settings_menu():
             cfg['MasterQsvQuality'] = read_int_range('Master LUT - Qualita QSV (10-24)', cfg['MasterQsvQuality'], 10, 24)
             cfg['MasterNvencCq'] = read_int_range('Master LUT - Qualita NVENC CQ (10-24)', cfg['MasterNvencCq'], 10, 24)
             cfg['MasterX265Crf'] = read_int_range('Master LUT - Qualita x265 CRF (10-24)', cfg['MasterX265Crf'], 10, 24)
+        elif c == 'W':
+            cfg['MasterVerify'] = not bool(cfg.get('MasterVerify', True))
         elif c == 'A':
             cfg['Recurse'] = not cfg['Recurse']
         elif c == 'B':

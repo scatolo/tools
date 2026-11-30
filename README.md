@@ -41,7 +41,7 @@ Documento riferito a `squeeze.ps1` e `squeeze.py` (video DJI/Sony, foto JPEG e c
 - **Gli originali sono protetti di default (eliminazione opzionale).** Video e foto vanno nella cartella `out`, l'audio in `opus` (o `m4a`/`aac`/`mp3` in base al formato scelto). Se attivi l'opzione *Elimina originali* (`[O]` in Impostazioni o dalle opzioni rapide audio), il file sorgente viene eliminato **solo** dopo che il corrispondente file convertito è stato creato e verificato con successo.
 - **La qualità viene misurata, non presunta.** Se un file scende sotto la soglia, viene ricodificato in automatico a qualità più alta.
 - **Niente file a metà.** Ogni file viene scritto con estensione `.part` e rinominato solo a lavoro finito.
-- **È riprendibile.** Se interrompi e rilanci, i file già pronti in `out` non vengono rifatti.
+- **È riprendibile (anche nelle verifiche).** Il log CSV viene scritto riga per riga man mano che ogni file termina: se interrompi e rilanci (con `Sovrascrivi` disattivato), i file già pronti e già verificati in un log precedente non vengono né ricodificati né riverificati (e puoi comunque forzare una riesecuzione completa premendo `r` al prompt di avvio).
 
 ### Risultati di riferimento (dai test reali)
 
@@ -168,7 +168,7 @@ Workflow consigliato, la prima volta che usi lo strumento su una nuova fotocamer
 | **4** | Comprime, misura il VMAF e ricodifica da solo i file sotto soglia. | La modalità normale. Mostra la barra di avanzamento dinamica. Un output già presente viene verificato, non rifatto. |
 | **5** | Misura il VMAF di output già esistenti. | Utile per controllare file fatti in altro modo. |
 | **11** | Test qualità su uno spezzone/clip video con più valori CQ/CRF. | Confronta dimensioni, percentuale di risparmio, bitrate e VMAF senza scrivere in `out`. Se è attiva una LUT 3D, la applica sia all'output sia al riferimento VMAF. |
-| **12** | **Master colorato** (applica LUT 3D ad alta qualità). | Esporta i clip colorati in `<sorgente>\colored` (`MasterQsvQuality` / `MasterNvencCq` / `MasterX265Crf`, default `16`/`16`/`14`), senza scartare i file più grandi dell'originale. |
+| **12** | **Master colorato** (applica LUT 3D ad alta qualità). | Esporta i clip colorati in `<sorgente>\colored` (`MasterQsvQuality` / `MasterNvencCq` / `MasterX265Crf`, default `16`/`16`/`14`), senza scartare i file più grandi dell'originale. Prima dell'avvio puoi premere `[v]` per attivare/disattivare la verifica VMAF. |
 | **13** | Gestione **LUT 3D** (`.cube` / `.3dl`). | Scansiona la cartella `luts\` accanto allo script e la cartella sorgente, permette di scegliere un `.cube` (es. DJI D-Log M → Rec.709) e di attivare/disattivare la LUT globalmente. |
 | **6** | Menu impostazioni. | Vedi [sezione 5](#5-impostazioni-e-file-di-configurazione). |
 | **7** | Comprime le foto JPEG, poi SSIM + metadati + retry. | Salta le foto già compresse almeno quanto il target. |
@@ -199,6 +199,7 @@ Prima di ogni lotto lo script mostra un riepilogo (numero file, encoder, qualit�
 | `T` | LUT 3D (`.cube`) | OFF | ON / OFF | Apre il gestore LUT (`[13]`) per attivare, disattivare o cambiare file `.cube`/`.3dl` |
 | `U` | Interpolazione LUT | `tetrahedral` | tetrahedral / trilinear / pyramid / prism / nearest | `tetrahedral` è lo standard consigliato per LUT 10-bit senza artefatti sulle sfumature |
 | `V` | Qualità Master LUT | QSV 16 / NVENC 16 / x265 14 | 10-24 | Qualità usata dalla voce `[12] Master colorato` per tenere un master fedele in `colored` |
+| `W` | Verifica VMAF Master | SI | SI/NO | Attiva o disattiva la verifica VMAF nella voce `[12]` (modificabile anche al volo con `[v]` prima dell'avvio) |
 | `G` | Qualità foto (JPEG) | 90 | 50-98 | Qualità di partenza per `magick -quality` |
 | `H` | Soglia SSIM foto | 0.990 | 0.95-0.9999 | Sotto, la foto viene rifatta a Q più alta |
 | `I` | JPEG progressivo | SI | SI/NO | File un po' più piccoli; compatibile con i browser e i social |
@@ -267,6 +268,7 @@ Viene creato accanto allo script e riscritto a ogni modifica. Puoi editarlo a ma
   "MasterNvencCq": 16,
   "MasterQsvQuality": 16,
   "MasterX265Crf": 14,
+  "MasterVerify": true,
   "AudioFormat": "opus",
   "AudioLayout": "mirror",
   "AudioOutDir": "",
@@ -437,9 +439,9 @@ La voce `[10]` integra nativamente le funzionalità di **musNav** insieme al ris
 - Con **sottocartelle** attive (`A`), la struttura viene replicata in `out` (e nella cartella audio in modalità `mirror`, oppure riorganizzata per `Artista/Album` in modalità `artist_album`).
 - I file nelle cartelle di output (`out`, `colored`, `opus`, `m4a`, `aac`, `mp3`) **non** vengono rielaborati.
 
-### 8.2 Log CSV
+### 8.2 Log CSV incrementale e ripresa automatica
 
-A fine lotto viene creato nella cartella di output:
+Durante l'elaborazione viene creato nella cartella di output e **aggiornato riga per riga al termine di ogni singolo file**:
 
 - `log_video_AAAAMMGG_HHMMSS.csv`
 - `log_photo_AAAAMMGG_HHMMSS.csv`
@@ -447,17 +449,25 @@ A fine lotto viene creato nella cartella di output:
 
 Colonne video: `File, InMB, OutMB, Saved, Quality, VMAF, Audio, Status`. Colonne foto: `File, InMB, OutMB, Saved, Quality, SSIM, Meta, Status`. Colonne audio: `File, InMB, OutMB, Saved, Formato, Bitrate, Tags, Cover, Status`. `Saved` è la percentuale risparmiata; `Tags` è il numero di tag scritti, `Cover` l'esito della copertina (`copiata`/`estratta`/`convertita`/`presente`/`-`).
 
+Se il lotto viene interrotto (volontariamente con `Ctrl+C` o per un blocco imprevisto), il log parziale rimane comunque salvato fino all'ultimo file completato. Alla riapertura con `Sovrascrivi` disattivato, Squeeze legge automaticamente i log precedenti nella cartella di output:
+
+- i file già verificati (con dimensioni `InMB`/`OutMB` invariate e metrica `VMAF` o `SSIM`+`Meta` presente) **saltano sia la ricodifica sia la verifica**, rivalutando lo stato rispetto alla soglia attuale (`OK (da log)`, `SOTTO SOGLIA (da log)`, `CONTROLLA METADATI (da log)`);
+- i file precedentemente scartati come `SALTATO: output piu grande` alla stessa qualità target non vengono ricodificati invano (`SALTATO: output piu grande (da log)`);
+- i file non verificati (es. `COMPRESSO (non verificato)`), in errore (`ERRORE ...`, `VMAF non letto`) o con dimensioni cambiate vengono regolarmente elaborati/verificati;
+- nel riepilogo pre-lotto viene indicato quanti file saranno ripresi dai log precedenti e puoi premere **`r`** per ignorare i log e rieseguire tutto da zero (oppure attivare `Sovrascrivi` in `[6]`).
+
 ### 8.3 Stati
 
 | Stato | Significato | Cosa fare |
 |---|---|---|
 | `OK` | Conversione/verifica completata con successo | Nulla |
+| `OK (da log)` | File già presente e già verificato in un log precedente (verifica saltata) | Nulla (premi `r` al prompt per riverificare) |
 | `OK (orig. eliminato)` | Conversione riuscita e file sorgente rimosso (`DeleteOriginals` attivo) | Nulla |
 | `COMPRESSO (non verificato)` | Fatto senza verifica | Verifica con `[5]`/`[8]` se serve |
-| `MASTER COLORATO (non verificato)` | Master colorato `[12]` completato senza `libvmaf` | Controlla visivamente il file in `colored` |
-| `SOTTO SOGLIA` | Anche dopo i retry, qualità sotto la soglia | Tieni l'originale o alza la qualità |
-| `CONTROLLA METADATI` | Foto: mancano tag rispetto all'originale | Tieni l'originale |
-| `SALTATO: output piu grande` | Video/Foto: l'output pesava più dell'originale: scartato | Il file era già molto compresso |
+| `MASTER COLORATO (non verificato)` | Master colorato `[12]` completato senza verifica VMAF (disattivata in `[W]`/`[v]` o `libvmaf` assente) | Controlla visivamente il file in `colored` |
+| `SOTTO SOGLIA` / `SOTTO SOGLIA (da log)` | Anche dopo i retry (o dal log precedente), qualità sotto la soglia attuale | Tieni l'originale o alza la qualità |
+| `CONTROLLA METADATI` / `... (da log)` | Foto: mancano tag rispetto all'originale | Tieni l'originale |
+| `SALTATO: output piu grande` / `... (da log)` | Video/Foto: l'output pesava più dell'originale: scartato | Il file era già molto compresso |
 | `GIA COMPRESSA (Q~N)` | Foto già a qualità ≤ target | Abbassa la qualità in `G` per forzare |
 | `ESISTENTE` | Output già presente (con `Sovrascrivi` disattivato) | Attiva `Sovrascrivi` (`B`) per rifarlo |
 | `MANCA OUTPUT` | In verifica: nessun output corrispondente | Comprimi prima il file |
@@ -465,7 +475,7 @@ Colonne video: `File, InMB, OutMB, Saved, Quality, VMAF, Audio, Status`. Colonne
 | `VERIFICA DISATTIVATA` | Foto: verifica spenta in `J` | Riattivala |
 | `ERRORE ...` | ffmpeg/magick falliti o file non leggibile | Controlla il file con `[2]` |
 
-Nelle modalità `[4]` e `[7]`, un output **già presente** non viene ricodificato ma viene **verificato**; il retry parte solo per i file codificati in quella esecuzione.
+Nelle modalità `[4]`, `[5]`, `[7]`, `[8]` e `[12]` (con VMAF attiva), un output **già presente** non viene ricodificato e, se già verificato in un log precedente con dimensioni invariate, **non viene nemmeno riverificato**; se invece non risulta ancora verificato (es. compresso prima con `[3]`), viene verificato normalmente (il retry parte solo per i file codificati in quella esecuzione).
 
 La conversione audio `[10]` non ha verifica di qualità: gli stati sono `OK` (o `OK (orig. eliminato)` se `DeleteOriginals` è attivo), `ESISTENTE` e `ERRORE ffmpeg`.
 
