@@ -54,11 +54,13 @@ $script:Cfg = [ordered]@{
     X265Preset          = 'medium'      # ultrafast ... slow, slower
     VmafThreshold       = 96            # sotto questo punteggio il file e' "da rifare"
     VmafSubsample       = 5             # 1 = tutti i frame (lento), 5 = un frame ogni 5
+    VmafAuto4k          = $true         # usa vmaf_4k_v0.6.1 automaticamente sui video >= 4K (3840px)
     AutoRetry           = $true         # ricodifica automatica se sotto soglia
     MaxRetries          = 2
     Overwrite           = $false        # sovrascrive output gia' esistenti
     PreserveDates       = $true         # copia data creazione/modifica sull'output
     DeleteOriginals     = $false        # elimina i file sorgente convertiti con esito OK
+    Force10Bit          = $true         # codifica HEVC 10-bit (main10) anche per sorgenti 8-bit (riduce banding)
     AudioMode           = 'auto'        # auto = PCM -> AAC, altri formati in copia | copy | aac
     AacBitrate          = 320           # kb/s, usato quando l'audio dei video viene convertito in AAC
     NormalizeXvYCC      = $true         # Sony: tag trasferimento xvYCC -> bt709 (solo etichetta, pixel invariati)
@@ -108,6 +110,8 @@ function Import-Config {
     if ([string]::IsNullOrWhiteSpace("$($script:Cfg.AudioFallbackArtist)")) { $script:Cfg.AudioFallbackArtist = 'Unknown' }
     if ([string]::IsNullOrWhiteSpace("$($script:Cfg.AudioFallbackAlbum)")) { $script:Cfg.AudioFallbackAlbum = 'Unknown' }
     $script:Cfg.DeleteOriginals = [bool]$script:Cfg.DeleteOriginals
+    $script:Cfg.Force10Bit = [bool]$script:Cfg.Force10Bit
+    $script:Cfg.VmafAuto4k = [bool]$script:Cfg.VmafAuto4k
     $script:Cfg.LutEnabled = [bool]$script:Cfg.LutEnabled
     $script:Cfg.MasterVerify = [bool]$script:Cfg.MasterVerify
     if ($script:Cfg.LutInterp -notin @('tetrahedral', 'trilinear', 'pyramid', 'prism', 'nearest')) {
@@ -659,6 +663,8 @@ function Invoke-Encode {
     $part = "$Dst.part"
     $fmt  = if ([IO.Path]::GetExtension($Dst).ToLower() -eq '.mov') { 'mov' } else { 'mp4' }
     $is10 = ("$($Info.PixFmt)" -match '10')
+    $out10 = $is10 -or [bool]$script:Cfg.Force10Bit
+    $upconvert10 = $out10 -and (-not $is10)
     $chromaNon420 = ("$($Info.PixFmt)" -match '422|444')   # es. Sony XAVC HS 4:2:2: si converte a 4:2:0
     $hasLut = -not [string]::IsNullOrWhiteSpace($LutPath)
 
@@ -667,17 +673,18 @@ function Invoke-Encode {
     $maps = @('-map', '0:V:0', '-map', '0:a?', '-dn', '-map_metadata', '0')
     $audio = @('-c:a', 'copy')
     if (Test-AudioToAac $Info) { $audio = @('-c:a', 'aac', '-b:a', "$($script:Cfg.AacBitrate)k") }
-    $mux  = @('-movflags', 'use_metadata_tags+faststart', '-tag:v', 'hvc1') +
+    $mux  = @('-fps_mode', 'passthrough', '-movflags', 'use_metadata_tags+faststart', '-tag:v', 'hvc1') +
             @(Get-ColorArgs $Info $hasLut) + $audio + @('-f', $fmt)
     $durArg = if ($Duration -gt 0) { @('-t', "$Duration") } else { @() }
 
     $attempts = @()
     if ($Enc -eq 'nvenc') {
-        $prof  = if ($is10) { 'main10' } else { 'main' }
-        $swFmt = if ($is10) { 'p010le' } else { 'nv12' }
+        $prof  = if ($out10) { 'main10' } else { 'main' }
+        $swFmt = if ($out10) { 'p010le' } else { 'nv12' }
         $preset = if ($script:Cfg.NvencPreset) { $script:Cfg.NvencPreset } else { 'p7' }
         $vencHq = @('-c:v', 'hevc_nvenc', '-profile:v', $prof, '-preset', $preset,
                     '-tune', 'hq', '-rc', 'vbr', '-cq', "$Q", '-b:v', '0',
+                    '-bf', '3', '-b_ref_mode', 'middle',
                     '-multipass', 'fullres', '-rc-lookahead', '32', '-spatial-aq', '1', '-temporal-aq', '1')
         $vencSafe = @('-c:v', 'hevc_nvenc', '-profile:v', $prof, '-preset', $preset,
                       '-rc', 'vbr', '-cq', "$Q", '-b:v', '0')
@@ -687,19 +694,17 @@ function Invoke-Encode {
             $attempts += , @{ Pre = @(); Vf = @('-vf', $vf1); Venc = $vencHq }
             $attempts += , @{ Pre = @(); Vf = @('-vf', $vf2); Venc = $vencSafe }
         } else {
-            if (-not $chromaNon420) {
+            if (-not $chromaNon420 -and -not $upconvert10) {
                 $attempts += , @{ Pre = @('-hwaccel', 'cuda', '-hwaccel_output_format', 'cuda'); Vf = @(); Venc = $vencHq }
             }
             $attempts += , @{ Pre = @(); Vf = @('-vf', "format=$swFmt"); Venc = $vencHq }
             $attempts += , @{ Pre = @(); Vf = @('-vf', "format=$swFmt"); Venc = $vencSafe }
         }
     } elseif ($Enc -eq 'qsv') {
-        $prof  = if ($is10) { 'main10' } else { 'main' }
-        $swFmt = if ($is10) { 'p010le' } else { 'nv12' }
-        $venc  = @('-c:v', 'hevc_qsv', '-profile:v', $prof, '-preset', 'veryslow',
-                   '-global_quality', "$Q", '-look_ahead', '1')
-        $vencSafe = @('-c:v', 'hevc_qsv', '-profile:v', $prof, '-preset', 'veryslow',
-                      '-global_quality', "$Q")
+        $prof  = if ($out10) { 'main10' } else { 'main' }
+        $swFmt = if ($out10) { 'p010le' } else { 'nv12' }
+        $venc  = @('-c:v', 'hevc_qsv', '-profile:v', $prof, '-preset', 'veryslow', '-global_quality', "$Q")
+        $vencSafe = @('-c:v', 'hevc_qsv', '-profile:v', $prof, '-global_quality', "$Q")
         if ($hasLut) {
             $vf1 = Get-LutFilterChain -LutPath $LutPath -Info $Info -OutPixFmt $swFmt
             $vf2 = Get-LutFilterChain -LutPath $LutPath -Info $Info -OutPixFmt $swFmt -Fallback $true
@@ -707,11 +712,12 @@ function Invoke-Encode {
             $attempts += , @{ Pre = @(); Vf = @('-vf', $vf2); Venc = $venc }
             $attempts += , @{ Pre = @(); Vf = @('-vf', $vf2); Venc = $vencSafe }
         } else {
-            if (-not $chromaNon420) { $attempts += , @{ Pre = @('-hwaccel', 'qsv', '-hwaccel_output_format', 'qsv'); Vf = @(); Venc = $venc } }
+            if (-not $chromaNon420 -and -not $upconvert10) { $attempts += , @{ Pre = @('-hwaccel', 'qsv', '-hwaccel_output_format', 'qsv'); Vf = @(); Venc = $venc } }
             $attempts += , @{ Pre = @(); Vf = @('-vf', "format=$swFmt"); Venc = $venc }
+            $attempts += , @{ Pre = @(); Vf = @('-vf', "format=$swFmt"); Venc = $vencSafe }
         }
     } else {
-        $pix  = if ($chromaNon420) { if ($is10) { 'yuv420p10le' } else { 'yuv420p' } } elseif ($Info.PixFmt) { $Info.PixFmt } else { 'yuv420p10le' }
+        $pix  = if ($out10) { 'yuv420p10le' } elseif ($chromaNon420) { 'yuv420p' } elseif ($Info.PixFmt) { $Info.PixFmt } else { 'yuv420p10le' }
         $venc = @('-c:v', 'libx265', '-preset', $script:Cfg.X265Preset, '-crf', "$Q", '-pix_fmt', $pix, '-x265-params', 'log-level=error')
         if ($hasLut) {
             $vf1 = Get-LutFilterChain -LutPath $LutPath -Info $Info -OutPixFmt $pix
@@ -725,7 +731,7 @@ function Invoke-Encode {
 
     try {
         foreach ($a in $attempts) {
-            $ffArgs = $base + $a.Pre + @('-i', $Src) + $maps + $a.Vf + $a.Venc + $mux + $durArg + @($part)
+            $ffArgs = $base + $a.Pre + @('-noautorotate', '-i', $Src) + $maps + $a.Vf + $a.Venc + $mux + $durArg + @($part)
             & ffmpeg @ffArgs
             if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $part)) {
                 Move-Item -LiteralPath $part -Destination $Dst -Force
@@ -746,47 +752,52 @@ function Measure-Vmaf([string]$Dist, [string]$Ref, [int]$Sub, [double]$Duration 
     $threads = [Environment]::ProcessorCount
     $hasLut = -not [string]::IsNullOrWhiteSpace($LutPath)
     $durArg = if ($Duration -gt 0) { @('-t', "$Duration") } else { @() }
+    $maxDim = if ($Info) { [math]::Max([int]$Info.Width, [int]$Info.Height) } else { 0 }
+    $use4k = [bool]$script:Cfg.VmafAuto4k -and ($maxDim -ge 3840)
+    $modelSpecs = if ($use4k) { @("model='version=vmaf_4k_v0.6.1':", '') } else { @('') }
 
     if ($hasLut) {
-        $vmafPix = if ($Info -and "$($Info.PixFmt)" -match '10') { 'yuv420p10le' } else { 'yuv420p' }
+        $out10 = ($Info -and "$($Info.PixFmt)" -match '10') -or [bool]$script:Cfg.Force10Bit
+        $vmafPix = if ($out10) { 'yuv420p10le' } else { 'yuv420p' }
         $chains = @(
             (Get-LutFilterChain -LutPath $LutPath -Info $Info -OutPixFmt $vmafPix),
             (Get-LutFilterChain -LutPath $LutPath -Info $Info -OutPixFmt $vmafPix -Fallback $true)
         )
         foreach ($refLut in $chains) {
-            if ($Sub -gt 1) {
-                # Sottocampiona prima di lut3d su entrambi i flussi: evita di calcolare la LUT sui frame saltati (2.5-4x piu' veloce)
-                $filter = "[0:v:0]framestep=${Sub},setpts=PTS-STARTPTS[dist];[1:v:0]framestep=${Sub},${refLut},setpts=PTS-STARTPTS[ref];[dist][ref]libvmaf=n_threads=${threads}:n_subsample=1"
-            } else {
-                $filter = "[1:v:0]${refLut}[ref];[0:v:0][ref]libvmaf=n_threads=${threads}:n_subsample=1"
-            }
-            $ffArgs = @('-hide_banner', '-nostats') + $durArg + @('-i', $Dist) + $durArg + @('-i', $Ref) +
-                      @('-lavfi', $filter, '-an', '-sn', '-dn', '-f', 'null', '-')
-            $lines = & ffmpeg @ffArgs 2>&1 | ForEach-Object { "$_" }
-            $m = $lines | Select-String 'VMAF score:\s*([\d\.,]+)'
-            if ($m) {
-                return [double]::Parse($m.Matches[0].Groups[1].Value.Replace(',', '.'), $script:Inv)
+            foreach ($modelSpec in $modelSpecs) {
+                if ($Sub -gt 1) {
+                    # Sottocampiona prima di lut3d su entrambi i flussi: evita di calcolare la LUT sui frame saltati (2.5-4x piu' veloce)
+                    $filter = "[0:v:0]framestep=${Sub},setpts=PTS-STARTPTS[dist];[1:v:0]framestep=${Sub},${refLut},setpts=PTS-STARTPTS[ref];[dist][ref]libvmaf=${modelSpec}n_threads=${threads}:n_subsample=1"
+                } else {
+                    $filter = "[1:v:0]${refLut}[ref];[0:v:0][ref]libvmaf=${modelSpec}n_threads=${threads}:n_subsample=1"
+                }
+                $ffArgs = @('-hide_banner', '-nostats') + $durArg + @('-noautorotate', '-i', $Dist) + $durArg + @('-noautorotate', '-i', $Ref) +
+                          @('-lavfi', $filter, '-an', '-sn', '-dn', '-f', 'null', '-')
+                $lines = & ffmpeg @ffArgs 2>&1 | ForEach-Object { "$_" }
+                $m = $lines | Select-String 'VMAF score:\s*([\d\.,]+)'
+                if ($m) {
+                    return [double]::Parse($m.Matches[0].Groups[1].Value.Replace(',', '.'), $script:Inv)
+                }
             }
         }
         return $null
     }
 
-    $filter  = "[0:v:0][1:v:0]libvmaf=n_threads=${threads}:n_subsample=${Sub}"
     $hwaccels = @()
     if ($script:NvencWorks) { $hwaccels += 'cuda' }
-    if ($script:QsvWorks)   { $hwaccels += 'qsv' }
     $hwaccels += 'none'
 
-    foreach ($hw in $hwaccels) {
-        $pre = if ($hw -eq 'cuda') { @('-hwaccel', 'cuda') }
-               elseif ($hw -eq 'qsv') { @('-hwaccel', 'qsv') }
-               else { @() }
-        $ffArgs = @('-hide_banner', '-nostats') + $pre + @('-i', $Dist) + $pre + @('-i', $Ref) +
-                  $durArg + @('-lavfi', $filter, '-an', '-sn', '-dn', '-f', 'null', '-')
-        $lines = & ffmpeg @ffArgs 2>&1 | ForEach-Object { "$_" }
-        $m = $lines | Select-String 'VMAF score:\s*([\d\.,]+)'
-        if ($m) {
-            return [double]::Parse($m.Matches[0].Groups[1].Value.Replace(',', '.'), $script:Inv)
+    foreach ($modelSpec in $modelSpecs) {
+        $filter = "[0:v:0][1:v:0]libvmaf=${modelSpec}n_threads=${threads}:n_subsample=${Sub}"
+        foreach ($hw in $hwaccels) {
+            $pre = if ($hw -eq 'cuda') { @('-hwaccel', 'cuda') } else { @() }
+            $ffArgs = @('-hide_banner', '-nostats') + $pre + @('-noautorotate', '-i', $Dist) + $pre + @('-noautorotate', '-i', $Ref) +
+                      $durArg + @('-lavfi', $filter, '-an', '-sn', '-dn', '-f', 'null', '-')
+            $lines = & ffmpeg @ffArgs 2>&1 | ForEach-Object { "$_" }
+            $m = $lines | Select-String 'VMAF score:\s*([\d\.,]+)'
+            if ($m) {
+                return [double]::Parse($m.Matches[0].Groups[1].Value.Replace(',', '.'), $script:Inv)
+            }
         }
     }
     return $null
@@ -1024,6 +1035,9 @@ function Invoke-VideoJob {
         New-Item -ItemType Directory -Force -Path (Split-Path $dst) | Out-Null
         $lutNote = if ($hasLut) { " + LUT $([IO.Path]::GetFileName($lutPath))" } else { '' }
         Write-Host ("   encode q={0} ({1}{2}) ..." -f $q, $Enc, $lutNote) -ForegroundColor DarkGray
+        if ($hasLut -and (("$($info.PixFmt)" -notmatch '10') -or ("$($info.Trc)" -in @('arib-std-b67', 'smpte2084')))) {
+            Write-Host ("   avviso: LUT attiva su sorgente 8-bit/HDR ({0}, {1}) -- verifica che sia davvero Log!" -f $info.PixFmt, $info.Trc) -ForegroundColor Yellow
+        }
         if ("$($info.PixFmt)" -match '422|444') {
             Write-Host ("   nota: sorgente {0} -> convertita a 4:2:0 (compatibile con tutti i player)" -f $info.PixFmt) -ForegroundColor Yellow
         }
@@ -2311,10 +2325,14 @@ function Start-Batch([string]$Mode, [string]$Kind = 'video') {
                         default { "x265 (CRF $($script:Cfg.X265Crf), preset $($script:Cfg.X265Preset))" }
                     }
                 }
-                Write-BoxLine -Text ("  Encoder           : {0}" -f $encDesc) -Color Gray
+                $tenNote = if ([bool]$script:Cfg.Force10Bit) { ' (output 10-bit)' } else { '' }
+                Write-BoxLine -Text ("  Encoder           : {0}{1}" -f $encDesc, $tenNote) -Color Gray
             }
             if ($activeLut) {
                 Write-BoxLine -Text ("  LUT 3D            : {0} ({1})" -f [IO.Path]::GetFileName($activeLut), $script:Cfg.LutInterp) -Color Yellow
+                if ($Mode -in @('compress', 'full')) {
+                    Write-BoxLine -Text "  ATTENZIONE        : LUT attiva -> applicata a TUTTI i video del lotto!" -Color Yellow
+                }
             }
             if ($Mode -ne 'verify') {
                 $aTxt = switch ($script:Cfg.AudioMode) {
@@ -2333,7 +2351,8 @@ function Start-Batch([string]$Mode, [string]$Kind = 'video') {
                     Write-BoxLine -Text "  Verifica VMAF     : NO (disattivata per Master [12])" -Color Yellow
                 }
             } elseif ($Mode -in @('full', 'verify')) {
-                Write-BoxLine -Text ("  Soglia VMAF       : {0}" -f $script:Cfg.VmafThreshold) -Color Gray
+                $v4kNote = if ([bool]$script:Cfg.VmafAuto4k) { ' (auto 4K)' } else { '' }
+                Write-BoxLine -Text ("  Soglia VMAF       : {0}{1}" -f $script:Cfg.VmafThreshold, $v4kNote) -Color Gray
             }
         }
         if ($Mode -ne 'verify') {
@@ -2350,14 +2369,18 @@ function Start-Batch([string]$Mode, [string]$Kind = 'video') {
         }
         Write-BoxLine -Text ("  Output            : {0}" -f $outRoot) -Color White
         $hasMasterVmafToggle = (-not $isAudio -and -not $isPhoto -and $Mode -eq 'master' -and $script:HasVmaf)
+        $hasLutDisableToggle = (-not $isAudio -and -not $isPhoto -and $Mode -in @('compress', 'full') -and [bool]$activeLut)
         $hasLogCacheToggle = (-not $isAudio -and $cacheHitCount -gt 0)
         if ($isAudio) {
             Write-BoxSep
             Write-BoxLine -Text "  Premi [m] per scegliere formato (Opus/M4A/AAC/MP3), Artista/Album o elimina originali" -Color Yellow
-        } elseif ($hasMasterVmafToggle -or $hasLogCacheToggle) {
+        } elseif ($hasMasterVmafToggle -or $hasLutDisableToggle -or $hasLogCacheToggle) {
             Write-BoxSep
             if ($hasMasterVmafToggle) {
                 Write-BoxLine -Text "  Premi [v] per attivare/disattivare la verifica VMAF su Master [12]" -Color Yellow
+            }
+            if ($hasLutDisableToggle) {
+                Write-BoxLine -Text "  Premi [l] per disattivare la LUT su questo lotto" -Color Yellow
             }
             if ($hasLogCacheToggle) {
                 Write-BoxLine -Text "  Premi [r] per attivare/disattivare il riutilizzo dei log precedenti" -Color Yellow
@@ -2390,15 +2413,21 @@ function Start-Batch([string]$Mode, [string]$Kind = 'video') {
                     -FallbackAlbum $script:Cfg.AudioFallbackAlbum -Ext $spec.Ext -Overwrite ([bool]$script:Cfg.Overwrite)
             }
             break
-        } elseif ($hasMasterVmafToggle -or $hasLogCacheToggle) {
+        } elseif ($hasMasterVmafToggle -or $hasLutDisableToggle -or $hasLogCacheToggle) {
             $opts = New-Object System.Collections.Generic.List[string]
             $opts.Add('s = avvia')
             if ($hasMasterVmafToggle) { $opts.Add('v = attiva/disattiva VMAF') }
+            if ($hasLutDisableToggle) { $opts.Add('l = disattiva LUT') }
             if ($hasLogCacheToggle)   { $opts.Add('r = ignora/usa log') }
             $opts.Add('n = annulla')
             $ans = Read-BoxPrompt ("Procedo? ({0}) [s]" -f ($opts -join ', '))
             if ($hasMasterVmafToggle -and $ans -in @('v', 'V')) {
                 $script:Cfg.MasterVerify = -not [bool]$script:Cfg.MasterVerify
+                Save-Config
+                continue
+            }
+            if ($hasLutDisableToggle -and $ans -in @('l', 'L')) {
+                $script:Cfg.LutEnabled = $false
                 Save-Config
                 continue
             }
@@ -2561,7 +2590,7 @@ function Show-Scan {
         }
         ($rows | Format-Table -AutoSize | Out-String -Width 220).TrimEnd() | Write-Host
         Write-Host ("Totale video: {0} file, {1} MB" -f $vids.Count, [math]::Round((($vids | Measure-Object Length -Sum).Sum) / 1MB, 1))
-        Write-Host "Nota: 'Trc' diverso da bt709 (es. arib-std-b67 = HLG) indica profilo colore non Normal." -ForegroundColor DarkGray
+        Write-Host "Nota: 'Trc' diverso da bt709 (es. arib-std-b67 = HLG) indica HDR/Log; DJI D-Log M usa tag bt709 (10-bit)." -ForegroundColor DarkGray
     }
     if ($pics.Count -gt 0) {
         Write-Host "`nFOTO (JPEG)" -ForegroundColor Cyan
@@ -3011,6 +3040,8 @@ function Show-SettingsMenu {
         Write-BoxLine -Text ("   [U] Interpolazione LUT    : {0}  (tetrahedral | trilinear | pyramid | prism)" -f $script:Cfg.LutInterp) -Color White
         Write-BoxLine -Text ("   [V] Qualita' Master LUT   : QSV {0} | NVENC CQ {1} | x265 CRF {2}" -f $script:Cfg.MasterQsvQuality, $script:Cfg.MasterNvencCq, $script:Cfg.MasterX265Crf) -Color White
         Write-BoxLine -Text ("   [W] Verifica VMAF Master  : {0}  (verifica qualita' nella voce [12])" -f (Format-OnOff $script:Cfg.MasterVerify)) -Color White
+        Write-BoxLine -Text ("   [X] Output 10-bit (8->10) : {0}  (riduce banding su notturni/8-bit)" -f (Format-OnOff $script:Cfg.Force10Bit)) -Color White
+        Write-BoxLine -Text ("   [Y] Modello VMAF 4K auto  : {0}  (usa vmaf_4k_v0.6.1 su video >= 4K)" -f (Format-OnOff $script:Cfg.VmafAuto4k)) -Color White
 
         Write-BoxLine -Text "  FOTO (JPEG)" -Color DarkCyan
         Write-BoxLine -Text ("   [G] Qualita' foto (JPEG)  : {0}  (90 archivio; piu' basso = piu' piccolo)" -f $script:Cfg.PhotoQuality) -Color White
@@ -3073,6 +3104,8 @@ function Show-SettingsMenu {
                 $script:Cfg.MasterX265Crf    = Read-IntRange 'Master LUT - Qualita x265 CRF (10-24)' $script:Cfg.MasterX265Crf 10 24
             }
             'W' { $script:Cfg.MasterVerify = -not [bool]$script:Cfg.MasterVerify }
+            'X' { $script:Cfg.Force10Bit = -not [bool]$script:Cfg.Force10Bit }
+            'Y' { $script:Cfg.VmafAuto4k = -not [bool]$script:Cfg.VmafAuto4k }
             'A' { $script:Cfg.Recurse = -not $script:Cfg.Recurse }
             'B' { $script:Cfg.Overwrite = -not $script:Cfg.Overwrite }
             'M' { $script:Cfg.PreserveDates = -not $script:Cfg.PreserveDates }

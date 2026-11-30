@@ -79,11 +79,13 @@ cfg = {
     'X265Preset': 'medium',
     'VmafThreshold': 96,
     'VmafSubsample': 5,
+    'VmafAuto4k': True,
     'AutoRetry': True,
     'MaxRetries': 2,
     'Overwrite': False,
     'DeleteOriginals': False,
     'PreserveDates': True,
+    'Force10Bit': True,
     'AudioMode': 'auto',
     'AacBitrate': 320,
     'NormalizeXvYCC': True,
@@ -138,6 +140,8 @@ def import_config():
             cfg['AudioFormat'] = 'opus'
         if cfg.get('AudioLayout') not in ('mirror', 'artist_album'):
             cfg['AudioLayout'] = 'mirror'
+        cfg['Force10Bit'] = bool(cfg.get('Force10Bit', True))
+        cfg['VmafAuto4k'] = bool(cfg.get('VmafAuto4k', True))
         cfg['LutEnabled'] = bool(cfg.get('LutEnabled', False))
         cfg['MasterVerify'] = bool(cfg.get('MasterVerify', True))
         if cfg.get('LutInterp') not in ('tetrahedral', 'trilinear', 'pyramid', 'prism', 'nearest'):
@@ -642,6 +646,8 @@ def invoke_encode(src, dst, info, enc, q, duration=0, lut_path=''):
     fmt = 'mov' if dst.lower().endswith('.mov') else 'mp4'
     pix_fmt = str(info.get('PixFmt') or '')
     is10 = '10' in pix_fmt
+    out10 = is10 or bool(cfg.get('Force10Bit', True))
+    upconvert10 = out10 and (not is10)
     chroma_non420 = ('422' in pix_fmt or '444' in pix_fmt)
     has_lut = bool(str(lut_path or '').strip())
 
@@ -652,16 +658,17 @@ def invoke_encode(src, dst, info, enc, q, duration=0, lut_path=''):
     if test_audio_to_aac(info):
         audio = ['-c:a', 'aac', '-b:a', f"{cfg['AacBitrate']}k"]
         
-    mux = ['-movflags', 'use_metadata_tags+faststart', '-tag:v', 'hvc1'] + get_color_args(info, has_lut) + audio + ['-f', fmt]
+    mux = ['-fps_mode', 'passthrough', '-movflags', 'use_metadata_tags+faststart', '-tag:v', 'hvc1'] + get_color_args(info, has_lut) + audio + ['-f', fmt]
     dur_arg = ['-t', str(duration)] if duration > 0 else []
 
     attempts = []
     if enc == 'nvenc':
-        prof = 'main10' if is10 else 'main'
-        sw_fmt = 'p010le' if is10 else 'nv12'
+        prof = 'main10' if out10 else 'main'
+        sw_fmt = 'p010le' if out10 else 'nv12'
         preset = cfg.get('NvencPreset', 'p7')
         venc_hq = ['-c:v', 'hevc_nvenc', '-profile:v', prof, '-preset', preset,
                    '-tune', 'hq', '-rc', 'vbr', '-cq', str(q), '-b:v', '0',
+                   '-bf', '3', '-b_ref_mode', 'middle',
                    '-multipass', 'fullres', '-rc-lookahead', '32', '-spatial-aq', '1', '-temporal-aq', '1']
         venc_safe = ['-c:v', 'hevc_nvenc', '-profile:v', prof, '-preset', preset,
                      '-rc', 'vbr', '-cq', str(q), '-b:v', '0']
@@ -671,15 +678,15 @@ def invoke_encode(src, dst, info, enc, q, duration=0, lut_path=''):
             attempts.append({'pre': [], 'vf': ['-vf', vf1], 'venc': venc_hq})
             attempts.append({'pre': [], 'vf': ['-vf', vf2], 'venc': venc_safe})
         else:
-            if not chroma_non420:
+            if not chroma_non420 and not upconvert10:
                 attempts.append({'pre': ['-hwaccel', 'cuda', '-hwaccel_output_format', 'cuda'], 'vf': [], 'venc': venc_hq})
             attempts.append({'pre': [], 'vf': ['-vf', f"format={sw_fmt}"], 'venc': venc_hq})
             attempts.append({'pre': [], 'vf': ['-vf', f"format={sw_fmt}"], 'venc': venc_safe})
     elif enc == 'qsv':
-        prof = 'main10' if is10 else 'main'
-        sw_fmt = 'p010le' if is10 else 'nv12'
-        venc = ['-c:v', 'hevc_qsv', '-profile:v', prof, '-preset', 'veryslow', '-global_quality', str(q), '-look_ahead', '1']
-        venc_safe = ['-c:v', 'hevc_qsv', '-profile:v', prof, '-preset', 'veryslow', '-global_quality', str(q)]
+        prof = 'main10' if out10 else 'main'
+        sw_fmt = 'p010le' if out10 else 'nv12'
+        venc = ['-c:v', 'hevc_qsv', '-profile:v', prof, '-preset', 'veryslow', '-global_quality', str(q)]
+        venc_safe = ['-c:v', 'hevc_qsv', '-profile:v', prof, '-global_quality', str(q)]
         qsv_pre = ['-qsv_device', '/dev/dri/renderD128'] if os.path.exists('/dev/dri/renderD128') else []
 
         if has_lut:
@@ -689,14 +696,18 @@ def invoke_encode(src, dst, info, enc, q, duration=0, lut_path=''):
             attempts.append({'pre': list(qsv_pre), 'vf': ['-vf', vf2], 'venc': venc})
             attempts.append({'pre': list(qsv_pre), 'vf': ['-vf', vf2], 'venc': venc_safe})
         else:
-            if not chroma_non420:
+            if not chroma_non420 and not upconvert10:
                 a1_pre = ['-hwaccel', 'qsv', '-hwaccel_output_format', 'qsv'] + qsv_pre
                 attempts.append({'pre': a1_pre, 'vf': [], 'venc': venc})
             attempts.append({'pre': list(qsv_pre), 'vf': ['-vf', f"format={sw_fmt}"], 'venc': venc})
+            attempts.append({'pre': list(qsv_pre), 'vf': ['-vf', f"format={sw_fmt}"], 'venc': venc_safe})
     else:
-        pix = 'yuv420p10le' if is10 else 'yuv420p'
-        if not chroma_non420 and info.get('PixFmt'):
-            pix = info['PixFmt']
+        if out10:
+            pix = 'yuv420p10le'
+        elif chroma_non420:
+            pix = 'yuv420p'
+        else:
+            pix = info.get('PixFmt') or 'yuv420p'
         venc = ['-c:v', 'libx265', '-preset', cfg['X265Preset'], '-crf', str(q), '-pix_fmt', pix, '-x265-params', 'log-level=error']
         if has_lut:
             vf1 = get_lut_filter_chain(lut_path, info, out_pix_fmt=pix)
@@ -708,7 +719,7 @@ def invoke_encode(src, dst, info, enc, q, duration=0, lut_path=''):
 
     try:
         for a in attempts:
-            ff_args = base + a['pre'] + ['-i', src] + maps + a['vf'] + a['venc'] + mux + dur_arg + [part]
+            ff_args = base + a['pre'] + ['-noautorotate', '-i', src] + maps + a['vf'] + a['venc'] + mux + dur_arg + [part]
             res = subprocess.run(ff_args)
             if res.returncode == 0 and os.path.exists(part):
                 os.replace(part, dst)
@@ -734,21 +745,46 @@ def measure_vmaf(dist, ref, sub, duration=0, lut_path='', info=None):
     threads = os.cpu_count() or 4
     has_lut = bool(str(lut_path or '').strip())
     dur_arg = ['-t', str(duration)] if duration > 0 else []
+    max_dim = max(int((info or {}).get('Width') or 0), int((info or {}).get('Height') or 0))
+    use_4k = bool(cfg.get('VmafAuto4k', True)) and max_dim >= 3840
+    model_specs = ["model='version=vmaf_4k_v0.6.1':", ''] if use_4k else ['']
 
     if has_lut:
-        vmaf_pix = 'yuv420p10le' if (info and '10' in str(info.get('PixFmt') or '')) else 'yuv420p'
+        out10 = (info and '10' in str(info.get('PixFmt') or '')) or bool(cfg.get('Force10Bit', True))
+        vmaf_pix = 'yuv420p10le' if out10 else 'yuv420p'
         chains = [
             get_lut_filter_chain(lut_path, info, out_pix_fmt=vmaf_pix),
             get_lut_filter_chain(lut_path, info, out_pix_fmt=vmaf_pix, fallback=True),
         ]
         for ref_lut in chains:
-            if sub > 1:
-                # Sottocampiona prima di lut3d su entrambi i flussi: evita di calcolare la LUT sui frame saltati (2.5-4x piu' veloce)
-                filter_str = f"[0:v:0]framestep={sub},setpts=PTS-STARTPTS[dist];[1:v:0]framestep={sub},{ref_lut},setpts=PTS-STARTPTS[ref];[dist][ref]libvmaf=n_threads={threads}:n_subsample=1"
-            else:
-                filter_str = f"[1:v:0]{ref_lut}[ref];[0:v:0][ref]libvmaf=n_threads={threads}:n_subsample=1"
-            ff_args = ['ffmpeg', '-hide_banner', '-nostats'] + dur_arg + ['-i', dist] + dur_arg + ['-i', ref] + \
-                      ['-lavfi', filter_str, '-an', '-sn', '-dn', '-f', 'null', '-']
+            for model_spec in model_specs:
+                if sub > 1:
+                    # Sottocampiona prima di lut3d su entrambi i flussi: evita di calcolare la LUT sui frame saltati (2.5-4x piu' veloce)
+                    filter_str = f"[0:v:0]framestep={sub},setpts=PTS-STARTPTS[dist];[1:v:0]framestep={sub},{ref_lut},setpts=PTS-STARTPTS[ref];[dist][ref]libvmaf={model_spec}n_threads={threads}:n_subsample=1"
+                else:
+                    filter_str = f"[1:v:0]{ref_lut}[ref];[0:v:0][ref]libvmaf={model_spec}n_threads={threads}:n_subsample=1"
+                ff_args = ['ffmpeg', '-hide_banner', '-nostats'] + dur_arg + ['-noautorotate', '-i', dist] + dur_arg + ['-noautorotate', '-i', ref] + \
+                          ['-lavfi', filter_str, '-an', '-sn', '-dn', '-f', 'null', '-']
+                try:
+                    res = subprocess.run(ff_args, capture_output=True, text=True)
+                    m = re.search(r'VMAF score:\s*([\d\.,]+)', res.stdout + "\n" + res.stderr)
+                    if m:
+                        return float(m.group(1).replace(',', '.'))
+                except Exception:
+                    pass
+        return None
+
+    hwaccels = []
+    if nvenc_works:
+        hwaccels.append('cuda')
+    hwaccels.append('none')
+
+    for model_spec in model_specs:
+        filter_str = f"[0:v:0][1:v:0]libvmaf={model_spec}n_threads={threads}:n_subsample={sub}"
+        for hw in hwaccels:
+            pre = ['-hwaccel', 'cuda'] if hw == 'cuda' else []
+            ff_args = ['ffmpeg', '-hide_banner', '-nostats'] + pre + ['-noautorotate', '-i', dist] + pre + ['-noautorotate', '-i', ref] + \
+                      dur_arg + ['-lavfi', filter_str, '-an', '-sn', '-dn', '-f', 'null', '-']
             try:
                 res = subprocess.run(ff_args, capture_output=True, text=True)
                 m = re.search(r'VMAF score:\s*([\d\.,]+)', res.stdout + "\n" + res.stderr)
@@ -756,36 +792,6 @@ def measure_vmaf(dist, ref, sub, duration=0, lut_path='', info=None):
                     return float(m.group(1).replace(',', '.'))
             except Exception:
                 pass
-        return None
-
-    filter_str = f"[0:v:0][1:v:0]libvmaf=n_threads={threads}:n_subsample={sub}"
-    
-    hwaccels = []
-    if nvenc_works:
-        hwaccels.append('cuda')
-    if qsv_works:
-        hwaccels.append('qsv')
-    hwaccels.append('none')
-
-    for hw in hwaccels:
-        pre = []
-        if hw == 'cuda':
-            pre.extend(['-hwaccel', 'cuda'])
-        elif hw == 'qsv':
-            pre.extend(['-hwaccel', 'qsv'])
-            if os.path.exists('/dev/dri/renderD128'):
-                pre.extend(['-qsv_device', '/dev/dri/renderD128'])
-            
-        ff_args = ['ffmpeg', '-hide_banner', '-nostats'] + pre + ['-i', dist] + pre + ['-i', ref] + \
-                  dur_arg + ['-lavfi', filter_str, '-an', '-sn', '-dn', '-f', 'null', '-']
-        
-        try:
-            res = subprocess.run(ff_args, capture_output=True, text=True)
-            m = re.search(r'VMAF score:\s*([\d\.,]+)', res.stdout + "\n" + res.stderr)
-            if m:
-                return float(m.group(1).replace(',', '.'))
-        except Exception:
-            pass
     return None
 
 # ----------------------------------------------------------------------------
@@ -1044,6 +1050,9 @@ def invoke_video_job(file_path, mode, enc, src_root, out_root, log_cache=None):
         lut_note = f" + LUT {os.path.basename(lut_path)}" if has_lut else ''
         print_color(f"   encode q={q} ({enc}{lut_note}) ...", GRAY)
         pix_fmt_str = str(info.get('PixFmt') or '')
+        trc_str = str(info.get('Trc') or '')
+        if has_lut and (('10' not in pix_fmt_str) or (trc_str in ('arib-std-b67', 'smpte2084'))):
+            print_color(f"   avviso: LUT attiva su sorgente 8-bit/HDR ({info.get('PixFmt')}, {info.get('Trc')}) -- verifica che sia davvero Log!", YELLOW)
         if '422' in pix_fmt_str or '444' in pix_fmt_str:
             print_color(f"   nota: sorgente {info.get('PixFmt')} -> convertita a 4:2:0 (compatibile con tutti i player)", YELLOW)
         
@@ -2279,9 +2288,12 @@ def start_batch(mode, kind='video'):
                     enc_desc = f"Intel QSV (global_quality {cfg['QsvQuality']})"
                 else:
                     enc_desc = f"x265 (CRF {cfg['X265Crf']}, preset {cfg['X265Preset']})"
-                write_box_line(f"  Encoder           : {enc_desc}", color=GRAY)
+                ten_note = ' (output 10-bit)' if bool(cfg.get('Force10Bit', True)) else ''
+                write_box_line(f"  Encoder           : {enc_desc}{ten_note}", color=GRAY)
             if active_lut:
                 write_box_line(f"  LUT 3D            : {os.path.basename(active_lut)} ({cfg['LutInterp']})", color=YELLOW)
+                if mode in ('compress', 'full'):
+                    write_box_line("  ATTENZIONE        : LUT attiva -> applicata a TUTTI i video del lotto!", color=YELLOW)
             if mode != 'verify':
                 if cfg['AudioMode'] == 'copy': a_txt = 'copia originale'
                 elif cfg['AudioMode'] == 'aac': a_txt = f"AAC {cfg['AacBitrate']}k"
@@ -2295,7 +2307,8 @@ def start_batch(mode, kind='video'):
                 else:
                     write_box_line("  Verifica VMAF     : NO (disattivata per Master [12])", color=YELLOW)
             elif mode in ('full', 'verify'):
-                write_box_line(f"  Soglia VMAF       : {cfg['VmafThreshold']}", color=GRAY)
+                v4k_note = ' (auto 4K)' if bool(cfg.get('VmafAuto4k', True)) else ''
+                write_box_line(f"  Soglia VMAF       : {cfg['VmafThreshold']}{v4k_note}", color=GRAY)
 
         del_col = YELLOW if cfg['DeleteOriginals'] else GRAY
         del_txt = 'SI (elimina sorgente dopo conversione OK)' if cfg['DeleteOriginals'] else 'NO (mantieni sorgenti)'
@@ -2307,11 +2320,14 @@ def start_batch(mode, kind='video'):
                 write_box_line(f"  Log precedenti    : {cache_hit_count} file trovati ma IGNORATI (riesecuzione completa)", color=YELLOW)
         write_box_line(f"  Output            : {out_root}")
         has_master_vmaf_toggle = (not is_photo and not is_audio and mode == 'master' and has_vmaf)
+        has_lut_disable_toggle = (not is_photo and not is_audio and mode in ('compress', 'full') and bool(active_lut))
         has_log_cache_toggle = (not is_audio and cache_hit_count > 0)
-        if has_master_vmaf_toggle or has_log_cache_toggle:
+        if has_master_vmaf_toggle or has_lut_disable_toggle or has_log_cache_toggle:
             write_box_sep()
             if has_master_vmaf_toggle:
                 write_box_line("  Premi [v] per attivare/disattivare la verifica VMAF su Master [12]", color=YELLOW)
+            if has_lut_disable_toggle:
+                write_box_line("  Premi [l] per disattivare la LUT su questo lotto", color=YELLOW)
             if has_log_cache_toggle:
                 write_box_line("  Premi [r] per attivare/disattivare il riutilizzo dei log precedenti", color=YELLOW)
         write_box_bottom()
@@ -2337,16 +2353,22 @@ def start_batch(mode, kind='video'):
                 save_config()
                 audio_plan = plan_audio_outputs(audio_infos, src_root, out_root, cfg['AudioLayout'], fb_artist, fb_album, audio_spec['Ext'], cfg['Overwrite'])
             break
-        elif has_master_vmaf_toggle or has_log_cache_toggle:
+        elif has_master_vmaf_toggle or has_lut_disable_toggle or has_log_cache_toggle:
             opts = ['s = avvia']
             if has_master_vmaf_toggle:
                 opts.append('v = attiva/disattiva VMAF')
+            if has_lut_disable_toggle:
+                opts.append('l = disattiva LUT')
             if has_log_cache_toggle:
                 opts.append('r = ignora/usa log')
             opts.append('n = annulla')
             ans = read_box_prompt(f"Procedo? ({', '.join(opts)}) [s]")
             if has_master_vmaf_toggle and ans.lower() == 'v':
                 cfg['MasterVerify'] = not bool(cfg.get('MasterVerify', True))
+                save_config()
+                continue
+            if has_lut_disable_toggle and ans.lower() == 'l':
+                cfg['LutEnabled'] = False
                 save_config()
                 continue
             if has_log_cache_toggle and ans.lower() == 'r':
@@ -2506,7 +2528,7 @@ def show_scan():
         print(format_table(rows, ['File', 'MB', 'Codec', 'Res', 'FPS', 'PixFmt', 'Trc', 'Audio', 'Sec', 'Mbps']))
         tot_mb = sum(f.stat().st_size for f in vids) / (1024*1024)
         print(f"Totale video: {len(vids)} file, {tot_mb:.1f} MB")
-        print_color("Nota: 'Trc' diverso da bt709 (es. arib-std-b67 = HLG) indica profilo colore non Normal.", GRAY)
+        print_color("Nota: 'Trc' diverso da bt709 (es. arib-std-b67 = HLG) indica HDR/Log; DJI D-Log M usa tag bt709 (10-bit).", GRAY)
 
     if pics:
         print_color("\nFOTO (JPEG)", CYAN)
@@ -2978,6 +3000,8 @@ def show_settings_menu():
         write_box_line(f"   [U] Interpolazione LUT    : {cfg['LutInterp']}  (tetrahedral | trilinear | pyramid | prism)")
         write_box_line(f"   [V] Qualita' Master LUT   : QSV {cfg['MasterQsvQuality']} | NVENC CQ {cfg['MasterNvencCq']} | x265 CRF {cfg['MasterX265Crf']}")
         write_box_line(f"   [W] Verifica VMAF Master  : {format_on_off(cfg['MasterVerify'])}  (verifica qualita' nella voce [12])")
+        write_box_line(f"   [X] Output 10-bit (8->10) : {format_on_off(cfg['Force10Bit'])}  (riduce banding su notturni/8-bit)")
+        write_box_line(f"   [Y] Modello VMAF 4K auto  : {format_on_off(cfg['VmafAuto4k'])}  (usa vmaf_4k_v0.6.1 su video >= 4K)")
 
         write_box_line("  FOTO (JPEG)", color=CYAN)
         write_box_line(f"   [G] Qualita' foto (JPEG)  : {cfg['PhotoQuality']}  (90 archivio; piu' basso = piu' piccolo)")
@@ -3048,6 +3072,10 @@ def show_settings_menu():
             cfg['MasterX265Crf'] = read_int_range('Master LUT - Qualita x265 CRF (10-24)', cfg['MasterX265Crf'], 10, 24)
         elif c == 'W':
             cfg['MasterVerify'] = not bool(cfg.get('MasterVerify', True))
+        elif c == 'X':
+            cfg['Force10Bit'] = not bool(cfg.get('Force10Bit', True))
+        elif c == 'Y':
+            cfg['VmafAuto4k'] = not bool(cfg.get('VmafAuto4k', True))
         elif c == 'A':
             cfg['Recurse'] = not cfg['Recurse']
         elif c == 'B':

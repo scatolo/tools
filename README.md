@@ -200,6 +200,8 @@ Prima di ogni lotto lo script mostra un riepilogo (numero file, encoder, qualit�
 | `U` | Interpolazione LUT | `tetrahedral` | tetrahedral / trilinear / pyramid / prism / nearest | `tetrahedral` è lo standard consigliato per LUT 10-bit senza artefatti sulle sfumature |
 | `V` | Qualità Master LUT | QSV 16 / NVENC 16 / x265 14 | 10-24 | Qualità usata dalla voce `[12] Master colorato` per tenere un master fedele in `colored` |
 | `W` | Verifica VMAF Master | SI | SI/NO | Attiva o disattiva la verifica VMAF nella voce `[12]` (modificabile anche al volo con `[v]` prima dell'avvio) |
+| `X` | Output 10-bit (8→10) | SI | SI/NO | Codifica i sorgenti 8-bit (notturni, Sony A6100, GoPro, Pixel SDR) in HEVC 10-bit (`main10`) per ridurre il banding |
+| `Y` | Modello VMAF 4K auto | SI | SI/NO | Sui video ≥ 4K (3840px+) usa automaticamente `vmaf_4k_v0.6.1` (con fallback a `vmaf_v0.6.1` se assente) |
 | `G` | Qualità foto (JPEG) | 90 | 50-98 | Qualità di partenza per `magick -quality` |
 | `H` | Soglia SSIM foto | 0.990 | 0.95-0.9999 | Sotto, la foto viene rifatta a Q più alta |
 | `I` | JPEG progressivo | SI | SI/NO | File un po' più piccoli; compatibile con i browser e i social |
@@ -246,11 +248,13 @@ Viene creato accanto allo script e riscritto a ogni modifica. Puoi editarlo a ma
   "X265Preset": "medium",
   "VmafThreshold": 96,
   "VmafSubsample": 5,
+  "VmafAuto4k": true,
   "AutoRetry": true,
   "MaxRetries": 2,
   "Overwrite": false,
   "DeleteOriginals": false,
   "PreserveDates": true,
+  "Force10Bit": true,
   "AudioMode": "auto",
   "AacBitrate": 320,
   "NormalizeXvYCC": true,
@@ -352,10 +356,11 @@ VMAF e SSIM sono **medie** e non vedono bene alcuni difetti localizzati: *bandin
 
 | Elemento | Esito |
 |---|---|
-| Risoluzione, frame rate | Invariati |
+| Risoluzione, frame rate, rotazione, VFR | Risoluzione e frame rate invariati (VFR preservato con `-fps_mode passthrough`; la rotazione verticale 90°/270° e la risoluzione nativa restano intatte grazie a `-noautorotate`) |
+| Profondità bit (8-bit / 10-bit) | I sorgenti 10-bit restano 10-bit (`main10`); con `[X] Output 10-bit` attivo (default) anche i sorgenti 8-bit vengono codificati in `main10` per ridurre il *banding* su notturni, ombre e cieli |
 | Audio AAC (DJI) | **Copiato identico** |
 | Audio PCM (Sony) | Convertito in **AAC 320 kb/s** (modalità `auto`); `copy` lo lascia identico |
-| Data di creazione, tag generali del file | Conservati (`-map_metadata 0`) |
+| Data di creazione, GPS e tag generali del file | Conservati (`-map_metadata 0` + `use_metadata_tags`, incluse coordinate GPS `location` / ISO6709) |
 | Date del file (creazione/modifica) | Copiate sull'output |
 | Tag colore (primari, trasferimento, matrice, range) | Copiati dall'originale. Eccezione: *xvYCC* → *bt709* (opzione `E`, solo etichetta) |
 | Traccia timecode QuickTime (DJI) | Osservata nell'output nei test con DJI |
@@ -371,11 +376,11 @@ Se ti servono i dati giroscopio (per Gyroflow) o i metadati Sony per un clip, **
 Le action cam e i droni DJI (es. **Osmo Action 4**, Osmo Pocket 3, Air 3, Mavic 3) in modalità **D-Log M 10-bit** registrano un profilo logaritmico piatto per preservare le alte luci (neve, cielo, controluce) e ottenere immagini molto comprimibili, ma i colori risultano sbiaditi se visti direttamente.
 
 1. **Dove scaricare la LUT:** scarica la LUT ufficiale `.cube` per il tuo modello da [https://www.dji.com/it/lut](https://www.dji.com/it/lut) (per Osmo Action 4: *D-Log M to Rec.709*) e copiala nella cartella **`luts/`** accanto a `squeeze.ps1`/`squeeze.py` (oppure selezionala da `[13]`).
-2. **Come attivarla:** usa **`[13] Gestisci LUT 3D .cube`** nel menu principale (o `[T]` nelle Impostazioni). Quando è attiva, il badge **`LUT : [ATTIVA]`** appare in giallo nel menu così non rischi di applicarla per errore a clip già Rec.709/Normal.
-3. **Due flussi possibili:**
-   - **Colora + Comprimi in un solo passaggio (`[3]` / `[4]`):** applica la LUT durante la compressione verso `out/` — una sola ricodifica invece di due, zero perdita intermedia, e con `[4]` il **VMAF confronta il video compresso contro l'originale già passato nella stessa LUT**, misurando solo l'eventuale degrado di compressione.
-   - **Master colorato alta qualità (`[12]`):** applica la LUT a qualità quasi trasparente (`MasterQsvQuality 16` / `MasterNvencCq 16` / `MasterX265Crf 14`, modificabili con `[V]`) e salva in `colored/`, senza mai scartare un output più grande dell'originale D-Log.
-4. **Pipeline 10-bit e Intel Quick Sync (Core Ultra 7 255H):** Squeeze converte il flusso decodificato a `gbrp10le` con matrice/range espliciti (`scale=in_color_matrix=bt709:in_range=tv:flags=accurate_rnd+full_chroma_int`), applica `lut3d` con interpolazione **`tetrahedral`** (ottimale per evitare banding su neve e cieli), riconverte in 10-bit `p010le` per **`hevc_qsv`** (`-preset veryslow -look_ahead 1`) e imposta i tag VUI `bt709`/`tv` sul file finale.
+2. **Come attivarla:** usa **`[13] Gestisci LUT 3D .cube`** nel menu principale (o `[T]` nelle Impostazioni). Quando è attiva, il badge **`LUT : [ATTIVA]`** appare in giallo nel menu così non rischi di applicarla per errore a clip già Rec.709/Normal. Inoltre, prima di avviare `[3]`/`[4]` su un lotto, Squeeze mostra un avviso se la LUT è attiva (permette di disattivarla al volo premendo **`[l]`**) e segnala eventuali sorgenti 8-bit o HDR, poiché il D-Log M di DJI ha tag `bt709` (10-bit) identici al profilo Normal.
+3. **Due flussi possibili (evita la doppia ricodifica):**
+   - **Colora + Comprimi in un solo passaggio (`[4]` con LUT attiva, *consigliato*):** applica la LUT direttamente durante la compressione verso `out/` — **una sola ricodifica** invece di passare da `[12]` e poi `[4]`, zero perdita generazionale intermedia, e il **VMAF confronta il video compresso contro l'originale già passato nella stessa LUT**, misurando solo l'eventuale degrado di compressione. Se in futuro vorrai fare color grading manuale su alcune clip, conserva gli originali D-Log M.
+   - **Master colorato alta qualità (`[12]`):** applica la LUT a qualità quasi trasparente (`MasterQsvQuality 16` / `MasterNvencCq 16` / `MasterX265Crf 14`, modificabili con `[V]`) e salva in `colored/`, senza mai scartare un output più grande dell'originale D-Log (utile come file finale pronto all'uso, non per poi ricomprimerlo con `[4]`).
+4. **Pipeline 10-bit e Intel Quick Sync (Core Ultra 7 255H):** Squeeze converte il flusso decodificato a `gbrp10le` con matrice/range espliciti (`scale=in_color_matrix=bt709:in_range=tv:flags=accurate_rnd+full_chroma_int`), applica `lut3d` con interpolazione **`tetrahedral`** (ottimale per evitare banding su neve e cieli), riconverte in 10-bit `p010le` per **`hevc_qsv`** (`-preset veryslow`) e imposta i tag VUI `bt709`/`tv` sul file finale.
 
 ### 7.2 Foto
 
@@ -527,11 +532,11 @@ Un solo file `.ps1` (o `.py` su Linux), organizzato in sezioni:
 
 ```powershell
 ffmpeg -hide_banner -loglevel error -stats -y `
-  -hwaccel cuda -hwaccel_output_format cuda -i INPUT.MP4 `
+  -hwaccel cuda -hwaccel_output_format cuda -noautorotate -i INPUT.MP4 `
   -map 0:V:0 -map 0:a? -dn -map_metadata 0 `
   -c:v hevc_nvenc -profile:v main10 -preset p7 -tune hq -multipass fullres `
-  -rc vbr -cq 24 -b:v 0 -rc-lookahead 32 -spatial-aq 1 -temporal-aq 1 `
-  -movflags use_metadata_tags+faststart -tag:v hvc1 `
+  -rc vbr -cq 24 -b:v 0 -bf 3 -b_ref_mode middle -rc-lookahead 32 -spatial-aq 1 -temporal-aq 1 `
+  -fps_mode passthrough -movflags use_metadata_tags+faststart -tag:v hvc1 `
   -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv `
   -c:a copy -f mp4 INPUT_OUT.MP4.part
 ```
@@ -540,10 +545,10 @@ ffmpeg -hide_banner -loglevel error -stats -y `
 
 ```powershell
 ffmpeg -hide_banner -loglevel error -stats -y `
-  -hwaccel qsv -hwaccel_output_format qsv -i INPUT.MP4 `
+  -hwaccel qsv -hwaccel_output_format qsv -noautorotate -i INPUT.MP4 `
   -map 0:V:0 -map 0:a? -dn -map_metadata 0 `
-  -c:v hevc_qsv -profile:v main10 -preset veryslow -global_quality 24 -look_ahead 1 `
-  -movflags use_metadata_tags+faststart -tag:v hvc1 `
+  -c:v hevc_qsv -profile:v main10 -preset veryslow -global_quality 24 `
+  -fps_mode passthrough -movflags use_metadata_tags+faststart -tag:v hvc1 `
   -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv `
   -c:a copy -f mp4 INPUT_OUT.MP4.part
 ```
@@ -552,27 +557,29 @@ ffmpeg -hide_banner -loglevel error -stats -y `
 
 | Opzione | Perché c'è |
 |---|---|
+| `-noautorotate` | Evita che ffmpeg ruoti/scarti il tag `Rotation` sui video verticali (es. Action 4, Pixel, GoPro): conserva risoluzione nativa e orientamento |
+| `-fps_mode passthrough` | Preserva i timestamp variabili (VFR) degli smartphone senza duplicare/scartare fotogrammi |
 | `-map 0:V:0` | Prende solo il video vero (la `V` maiuscola esclude la copertina JPEG, che sarebbe ricodificata come video) |
 | `-map 0:a?` | Tutte le tracce audio; il `?` evita l'errore sui clip senza audio |
 | `-dn` | Esclude le tracce dati proprietarie, che il muxer MP4 rifiuta (errore "codec none") |
-| `-map_metadata 0` + `use_metadata_tags` | Conserva i tag globali |
+| `-map_metadata 0` + `use_metadata_tags` | Conserva i tag globali (data, modello, coordinate GPS) |
 | `-tag:v hvc1` | Compatibilità con Apple e molti player |
 | `faststart` | Sposta l'indice all'inizio: partenza più rapida in streaming |
 | tag colore | Letti da `ffprobe` e copiati, **non** forzati: D-Log e HLG restano corretti |
 
 **Percorsi di codifica NVENC (fallback a 3 livelli):**
 
-1. Livello 1: decodifica CUDA completa in GPU (`-hwaccel cuda -hwaccel_output_format cuda`) con opzioni avanzate HQ (`-multipass fullres`, `-spatial-aq 1`, `-temporal-aq 1`, `-rc-lookahead 32`). Se il clip è 4:2:2/4:4:4, questo livello viene saltato.
+1. Livello 1: decodifica CUDA completa in GPU (`-hwaccel cuda -hwaccel_output_format cuda`) con opzioni avanzate HQ (`-bf 3`, `-b_ref_mode middle`, `-multipass fullres`, `-spatial-aq 1`, `-temporal-aq 1`, `-rc-lookahead 32`). Se il clip è 4:2:2/4:4:4 o viene promosso da 8-bit a 10-bit (`Force10Bit`), questo livello viene saltato.
 2. Livello 2: decodifica software su CPU + `-vf format=p010le` (o `format=nv12`) e codifica NVENC HQ su GPU.
-3. Livello 3: decodifica software e codifica NVENC senza filtri AQ avanzati (safe mode per build o schede con limitazioni).
+3. Livello 3: decodifica software e codifica NVENC senza filtri AQ/B-frame avanzati (safe mode per build o schede con limitazioni).
 
-**Percorsi di codifica QSV (fallback automatico):**
+**Percorsi di codifica QSV (fallback a 3 livelli):**
 
-1. Decodifica e codifica interamente su GPU (`-hwaccel qsv -hwaccel_output_format qsv`).
-2. Se fallisce: decodifica software + `-vf format=p010le` (10 bit) o `format=nv12` (8 bit) e codifica QSV.
-3. Se la sorgente è **4:2:2 o 4:4:4** (es. Sony XAVC HS): il passo 1 viene saltato e il file viene convertito a 4:2:0.
+1. Decodifica e codifica interamente su GPU (`-hwaccel qsv -hwaccel_output_format qsv`). Saltato se la sorgente è 4:2:2/4:4:4 o se viene convertita da 8-bit a 10-bit (`Force10Bit`).
+2. Decodifica software + `-vf format=p010le` (10 bit) o `format=nv12` (8 bit) e codifica QSV (`-preset veryslow`).
+3. Fallback sicuro senza `-preset veryslow` se la GPU/driver non lo supporta.
 
-**x265:** `-c:v libx265 -preset <preset> -crf <N> -pix_fmt <formato> -x265-params log-level=error`. Il formato pixel segue la sorgente (4:2:2/4:4:4 → 4:2:0).
+**x265:** `-c:v libx265 -preset <preset> -crf <N> -pix_fmt <formato> -x265-params log-level=error`. Usa `yuv420p10le` se la sorgente è 10-bit o `Force10Bit` è attivo (4:2:2/4:4:4 → 4:2:0).
 
 **Audio (`Test-AudioToAac`):** in modalità `auto` converte in AAC solo se il codec inizia per `pcm` e i canali sono 1, 2 o 6; altrimenti copia. Con `aac` converte sempre (stessa limitazione sui canali); con `copy` non converte mai. Comando usato: `-c:a aac -b:a <N>k`.
 
@@ -581,13 +588,14 @@ ffmpeg -hide_banner -loglevel error -stats -y `
 ### 9.4 Misura VMAF (`Measure-Vmaf`)
 
 ```powershell
-ffmpeg -hide_banner -nostats -hwaccel cuda -i COMPRESSO -hwaccel cuda -i ORIGINALE `
+ffmpeg -hide_banner -nostats -noautorotate -i COMPRESSO -noautorotate -i ORIGINALE `
   -lavfi "[0:v:0][1:v:0]libvmaf=n_threads=<core>:n_subsample=<N>" -an -sn -dn -f null -
 ```
 
 - Primo input = compresso (*distorted*), secondo = originale (*reference*).
-- Supporta accelerazione decodifica a cascata: se l'encoder è NVENC prova prima `-hwaccel cuda`; se l'encoder è QSV o CUDA non risponde prova `-hwaccel qsv`; infine ricorre alla decodifica software su CPU.
-- Il numero viene letto dalla riga `VMAF score: ...`.
+- `-noautorotate` garantisce che compresso e originale abbiano sempre le stesse dimensioni di frame anche su clip verticali con tag `Rotation`.
+- **Modello 4K automatico (`VmafAuto4k`):** per video ≥ 3840px (4K/5.3K) usa `model='version=vmaf_4k_v0.6.1'` con fallback automatico a `vmaf_v0.6.1` se non supportato.
+- Decodifica: con NVENC attivo prova prima `-hwaccel cuda`, altrimenti decodifica software su CPU.
 - `n_subsample=5` analizza un frame ogni cinque: molto più veloce e sufficiente per individuare i file problematici.
 - Supporta un parametro opzionale di durata (usato da `[11]` per test rapidi su spezzoni).
 
