@@ -1313,7 +1313,7 @@ def get_exiftool_keys(path):
             m = re.match(r'^\[([^\]]+)\]\s+(\S+)\s*:', line)
             if m:
                 g, t = m.group(1), m.group(2)
-                if not re.match(r'^(System|File|ExifTool|Composite|JFIF|MPF.*|MPImage.*)$', g):
+                if not re.match(r'^(System|File|ExifTool|Composite|JFIF|MPF.*|MPImage.*|GoPro)$', g):
                     s.add(f"{g}:{t}")
     except Exception:
         pass

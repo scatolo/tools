@@ -702,7 +702,7 @@ magick INPUT.JPG -quality 90 -sampling-factor 2x1 -interlace JPEG `
 4. **SSIM**: `magick compare -metric SSIM COMPRESSA ORIGINALE null:`.
 5. Se SSIM è sotto soglia e il retry è attivo: nuova codifica con Q+3 (massimo 98), fino a `MaxRetries`.
 6. **Metadati** (`Test-PhotoMetadata`):
-   - con `exiftool`: elenco di tutti i tag (`-a -u -G1 -s`) escludendo i gruppi `System`, `File`, `ExifTool`, `Composite`, `JFIF`, `MPF*`, `MPImage*`; conta quelli dell'originale che mancano nell'output;
+   - con `exiftool`: elenco di tutti i tag (`-a -u -G1 -s`) escludendo i gruppi `System`, `File`, `ExifTool`, `Composite`, `JFIF`, `MPF*`, `MPImage*`, `GoPro`; conta quelli dell'originale che mancano nell'output;
    - senza `exiftool`: confronta le righe `%[EXIF:*]` lette da ImageMagick (tag EXIF standard, **non** il MakerNote).
 7. Dimensione, date e file affiancati come per i video.
 

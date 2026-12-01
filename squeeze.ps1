@@ -1285,7 +1285,7 @@ function Get-ExifToolKeys([string]$Path) {
     & $script:ExifTool -a -u -G1 -s $Path 2>$null | ForEach-Object {
         if ("$_" -match '^\[([^\]]+)\]\s+(\S+)\s*:') {
             $g = $Matches[1]; $t = $Matches[2]
-            if ($g -notmatch '^(System|File|ExifTool|Composite|JFIF|MPF.*|MPImage.*)$') { [void]$set.Add("${g}:${t}") }
+            if ($g -notmatch '^(System|File|ExifTool|Composite|JFIF|MPF.*|MPImage.*|GoPro)$') { [void]$set.Add("${g}:${t}") }
         }
     }
     return , $set
