@@ -93,6 +93,17 @@ $script:Cfg = [ordered]@{
     RenameHead          = ''            # prefisso (head) per rinomina massiva [14], supporta {data}, {YYYY-MM-DD}, ecc.
     RenameTail          = ''            # suffisso (tail) prima dell'estensione per rinomina massiva [14]
     RenameDayCutoffHour = 0             # ora cambio giorno (0 = mezzanotte; es. 4 -> 00:00..03:59 contano nel giorno precedente)
+    YtUploaderPath      = ''            # vuoto = auto-detect (tools\youtube\youtubeuploader.exe, PATH, ecc.)
+    YtSecretsPath       = ''            # vuoto = auto-detect (tools\youtube\client_secrets.json, ~/.config/youtubeuploader, ecc.)
+    YtTokenPath         = ''            # vuoto = request.token accanto a client_secrets.json (o tools\youtube\request.token)
+    YtPrivacy           = 'private'     # private | unlisted | public
+    YtTitleTemplate     = '{nome}'      # template titolo: supporta {nome}, {file}, {data}, {YYYY-MM-DD}, {nn}, ecc.
+    YtDescription       = '{nome}'      # template descrizione: supporta gli stessi segnaposto
+    YtPlaylistId        = ''            # ID playlist opzionale (multipli separati da virgola)
+    YtRateLimitKbps     = 0             # limite banda upload in Kbps (0 = illimitato)
+    YtDelaySec          = 5             # pausa in secondi tra un upload e il successivo
+    YtNotify            = $false        # notifica iscritti al caricamento (-notify=true/false)
+    YtSourceMode        = 'auto'        # auto (OutDir se ha video, altrimenti SourceDir) | out | source
 }
 
 function Import-Config {
@@ -132,6 +143,19 @@ function Import-Config {
     } else {
         $script:Cfg.RenameDayCutoffHour = 0
     }
+    if ($script:Cfg.YtPrivacy -notin @('private', 'unlisted', 'public')) { $script:Cfg.YtPrivacy = 'private' }
+    if ($script:Cfg.YtSourceMode -notin @('auto', 'out', 'source')) { $script:Cfg.YtSourceMode = 'auto' }
+    $script:Cfg.YtUploaderPath = if ($null -ne $script:Cfg.YtUploaderPath) { "$($script:Cfg.YtUploaderPath)" } else { '' }
+    $script:Cfg.YtSecretsPath = if ($null -ne $script:Cfg.YtSecretsPath) { "$($script:Cfg.YtSecretsPath)" } else { '' }
+    $script:Cfg.YtTokenPath = if ($null -ne $script:Cfg.YtTokenPath) { "$($script:Cfg.YtTokenPath)" } else { '' }
+    $script:Cfg.YtTitleTemplate = if ([string]::IsNullOrWhiteSpace("$($script:Cfg.YtTitleTemplate)")) { '{nome}' } else { "$($script:Cfg.YtTitleTemplate)" }
+    $script:Cfg.YtDescription = if ($null -ne $script:Cfg.YtDescription) { "$($script:Cfg.YtDescription)" } else { '{nome}' }
+    $script:Cfg.YtPlaylistId = if ($null -ne $script:Cfg.YtPlaylistId) { "$($script:Cfg.YtPlaylistId)" } else { '' }
+    $ytRate = 0
+    if ([int]::TryParse("$($script:Cfg.YtRateLimitKbps)", [ref]$ytRate) -and $ytRate -ge 0) { $script:Cfg.YtRateLimitKbps = $ytRate } else { $script:Cfg.YtRateLimitKbps = 0 }
+    $ytDelay = 5
+    if ([int]::TryParse("$($script:Cfg.YtDelaySec)", [ref]$ytDelay) -and $ytDelay -ge 0) { $script:Cfg.YtDelaySec = $ytDelay } else { $script:Cfg.YtDelaySec = 5 }
+    $script:Cfg.YtNotify = [bool]$script:Cfg.YtNotify
 
     # Migrazione automatica delle estensioni/cover audio dal vecchio default WAV/FLAC a tutti i formati musNav
     $curExts = @($script:Cfg.OpusExtensions | ForEach-Object { "$_".ToLower() })
@@ -479,6 +503,58 @@ $script:HasFfmpeg = $false
 $script:MagickExe = $null
 $script:MagickSsim = $false
 $script:ExifTool = $null
+$script:YtUploaderExe = $null
+$script:YtUploaderVer = ''
+
+function Resolve-YtUploader {
+    $cands = @()
+    $cfgPath = "$($script:Cfg.YtUploaderPath)".Trim().Trim('"').Trim("'")
+    if (-not [string]::IsNullOrWhiteSpace($cfgPath)) { $cands += $cfgPath }
+    $cands += (Join-Path $scriptDir 'youtube\youtubeuploader.exe')
+    $cands += (Join-Path $scriptDir 'youtubeuploader.exe')
+    $cmd = Get-Command youtubeuploader -ErrorAction SilentlyContinue
+    if ($cmd) { $cands += $cmd.Source }
+    $legacyPath = 'C:\Users\thoma\Videos\uploader\youtubeuploader.exe'
+    $cands += $legacyPath
+
+    foreach ($c in $cands) {
+        if (-not [string]::IsNullOrWhiteSpace($c) -and (Test-Path -LiteralPath $c -PathType Leaf)) {
+            return $c
+        }
+    }
+    return $null
+}
+
+function Resolve-YtSecrets([string]$UploaderExe = '') {
+    $cands = @()
+    $cfgPath = "$($script:Cfg.YtSecretsPath)".Trim().Trim('"').Trim("'")
+    if (-not [string]::IsNullOrWhiteSpace($cfgPath)) { $cands += $cfgPath }
+    $cands += (Join-Path $scriptDir 'youtube\client_secrets.json')
+    $cands += (Join-Path $scriptDir 'client_secrets.json')
+    if (-not [string]::IsNullOrWhiteSpace($UploaderExe)) {
+        $upDir = [IO.Path]::GetDirectoryName($UploaderExe)
+        if ($upDir) { $cands += (Join-Path $upDir 'client_secrets.json') }
+    }
+    if ($env:USERPROFILE) {
+        $cands += (Join-Path $env:USERPROFILE '.config\youtubeuploader\client_secrets.json')
+    }
+    foreach ($c in $cands) {
+        if (-not [string]::IsNullOrWhiteSpace($c) -and (Test-Path -LiteralPath $c -PathType Leaf)) {
+            return $c
+        }
+    }
+    return $null
+}
+
+function Resolve-YtToken([string]$SecretsPath = '') {
+    $cfgPath = "$($script:Cfg.YtTokenPath)".Trim().Trim('"').Trim("'")
+    if (-not [string]::IsNullOrWhiteSpace($cfgPath)) { return $cfgPath }
+    if (-not [string]::IsNullOrWhiteSpace($SecretsPath)) {
+        $secDir = [IO.Path]::GetDirectoryName($SecretsPath)
+        if ($secDir) { return (Join-Path $secDir 'request.token') }
+    }
+    return (Join-Path $scriptDir 'youtube\request.token')
+}
 
 function Test-AudioEncoderAvailable([string]$Fmt = $script:Cfg.AudioFormat) {
     if (-not $script:HasFfmpeg) { return $false }
@@ -502,8 +578,19 @@ function Test-Tools {
         if ($cand) { $script:MagickExe = $cand.FullName }
     }
 
-    if (-not $script:HasFfmpeg -and -not $script:MagickExe) {
-        Write-Host "ERRORE: ne' ffmpeg/ffprobe ne' ImageMagick (magick) trovati nel PATH." -ForegroundColor Red
+    $script:YtUploaderExe = Resolve-YtUploader
+    $script:YtUploaderVer = ''
+    if ($script:YtUploaderExe) {
+        try {
+            $verOut = (& $script:YtUploaderExe -version 2>&1 | Out-String).Trim()
+            if ($verOut -match '([0-9]+\.[0-9]+(?:\.[0-9]+)?)') {
+                $script:YtUploaderVer = $Matches[1]
+            }
+        } catch { }
+    }
+
+    if (-not $script:HasFfmpeg -and -not $script:MagickExe -and -not $script:YtUploaderExe) {
+        Write-Host "ERRORE: ne' ffmpeg/ffprobe, ne' ImageMagick (magick), ne' youtubeuploader trovati nel PATH." -ForegroundColor Red
         return $false
     }
 
@@ -3769,6 +3856,454 @@ function Show-BulkRename {
     }
 }
 
+# ----------------------------------------------------------------------------
+#  UPLOAD YOUTUBE ([15]) - wrapper isolato su porjo/youtubeuploader
+# ----------------------------------------------------------------------------
+$script:YtDefaultExts = @('.mp4', '.mov', '.mkv', '.avi', '.m4v', '.webm')
+$script:YtLogFileName = 'youtube_uploads.csv'
+
+function Get-YtUploadTarget {
+    $srcDir = "$($script:Cfg.SourceDir)".Trim()
+    $outDir = Get-OutDir
+    $mode = "$($script:Cfg.YtSourceMode)".ToLowerInvariant()
+    if ($mode -notin @('auto', 'out', 'source')) { $mode = 'auto' }
+
+    if ($mode -eq 'out') {
+        return [PSCustomObject]@{ Dir = $outDir; Kind = 'out'; Exists = (Test-Path -LiteralPath $outDir -PathType Container) }
+    }
+    if ($mode -eq 'source') {
+        return [PSCustomObject]@{ Dir = $srcDir; Kind = 'source'; Exists = (Test-Path -LiteralPath $srcDir -PathType Container) }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($outDir) -and (Test-Path -LiteralPath $outDir -PathType Container)) {
+        $outFiles = @(Get-YtVideoFiles $outDir $false)
+        if ($outFiles.Count -gt 0) {
+            return [PSCustomObject]@{ Dir = $outDir; Kind = 'out'; Exists = $true }
+        }
+    }
+    return [PSCustomObject]@{ Dir = $srcDir; Kind = 'source'; Exists = (-not [string]::IsNullOrWhiteSpace($srcDir) -and (Test-Path -LiteralPath $srcDir -PathType Container)) }
+}
+
+function Get-YtVideoFiles([string]$TargetDir, [bool]$IsSourceRoot) {
+    if ([string]::IsNullOrWhiteSpace($TargetDir) -or -not (Test-Path -LiteralPath $TargetDir -PathType Container)) {
+        return @()
+    }
+    $exts = @($script:YtDefaultExts)
+    foreach ($e in @($script:Cfg.Extensions)) {
+        $le = "$e".ToLowerInvariant()
+        if ($le -and -not ($exts -contains $le)) { $exts += $le }
+    }
+    $p = @{ LiteralPath = $TargetDir; File = $true; ErrorAction = 'SilentlyContinue' }
+    if ($script:Cfg.Recurse) { $p.Recurse = $true }
+    $excl = if ($IsSourceRoot) { @(Get-RenameExcludeDirs) } else { @() }
+
+    $files = @(Get-ChildItem @p | Where-Object {
+        $f = $_
+        if ($f.Extension -ieq '.part') { return $false }
+        if (-not ($exts -contains $f.Extension.ToLowerInvariant())) { return $false }
+        foreach ($e in $excl) { if (Test-UnderDir $f.FullName $e) { return $false } }
+        return $true
+    } | Sort-Object FullName)
+    return @($files)
+}
+
+function Expand-YtTemplate([string]$Template, [IO.FileInfo]$File, [int]$Index) {
+    if ([string]::IsNullOrEmpty($Template)) { return '' }
+    $dInfo = Get-FileMediaDate $File
+    $effDate = $dInfo.Date
+    $cutoff = [int]$script:Cfg.RenameDayCutoffHour
+    if ($cutoff -gt 0 -and $dInfo.HasTime -and $effDate.Hour -lt $cutoff) {
+        $effDate = $effDate.AddDays(-1)
+    }
+    $expanded = Expand-RenameTemplate $Template $effDate $Index
+    $expanded = $expanded.Replace('{nome}', $File.BaseName).Replace('{file}', $File.Name)
+    return $expanded.Trim()
+}
+
+function Read-YtUploadLog([string]$TargetDir) {
+    $doneMap = @{}
+    if ([string]::IsNullOrWhiteSpace($TargetDir)) { return $doneMap }
+    $logPath = Join-Path $TargetDir $script:YtLogFileName
+    if (-not (Test-Path -LiteralPath $logPath -PathType Leaf)) { return $doneMap }
+    try {
+        $rows = @(Import-Csv -LiteralPath $logPath -Encoding UTF8)
+        foreach ($r in $rows) {
+            if ($null -eq $r) { continue }
+            $st = ("$($r.Status)").Trim().ToUpperInvariant()
+            if ($st -ne 'OK') { continue }
+            $rel = ("$($r.RelativePath)").Trim()
+            if (-not $rel) { $rel = ("$($r.File)").Trim() }
+            if (-not $rel) { continue }
+            $key = $rel.Replace('/', '\').ToLowerInvariant()
+            $doneMap[$key] = $r
+        }
+    } catch { }
+    return $doneMap
+}
+
+function Append-YtUploadLog([string]$TargetDir, $Row) {
+    if ([string]::IsNullOrWhiteSpace($TargetDir) -or $null -eq $Row) { return }
+    $logPath = Join-Path $TargetDir $script:YtLogFileName
+    try {
+        $Row | Export-Csv -LiteralPath $logPath -NoTypeInformation -Encoding UTF8 -Append
+    } catch {
+        Write-Host ("   avviso: impossibile aggiornare {0} ({1})" -f $script:YtLogFileName, $_.Exception.Message) -ForegroundColor DarkYellow
+    }
+}
+
+function Invoke-YouTubeUpload {
+    param(
+        [string]$ExePath,
+        [string]$FilePath,
+        [string]$Title,
+        [string]$Description,
+        [string]$Privacy,
+        [string]$SecretsPath,
+        [string]$TokenPath,
+        [string]$PlaylistIds = '',
+        [int]$RateLimitKbps = 0,
+        [bool]$Notify = $false
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Title)) {
+        $Title = [IO.Path]::GetFileNameWithoutExtension($FilePath)
+    }
+    $tokDir = [IO.Path]::GetDirectoryName($TokenPath)
+    if ($tokDir -and -not (Test-Path -LiteralPath $tokDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $tokDir -Force | Out-Null
+    }
+
+    $metaOut = Join-Path ([IO.Path]::GetTempPath()) ("squeeze_yt_{0}.json" -f ([guid]::NewGuid().ToString('N')))
+    $notifyStr = if ($Notify) { 'true' } else { 'false' }
+    $args = @(
+        '-filename', $FilePath,
+        '-title', $Title,
+        '-description', $Description,
+        '-privacy', $Privacy,
+        '-secrets', $SecretsPath,
+        '-cache', $TokenPath,
+        "-notify=$notifyStr",
+        '-metaJSONout', $metaOut
+    )
+
+    if (-not [string]::IsNullOrWhiteSpace($PlaylistIds)) {
+        foreach ($pidRaw in ($PlaylistIds -split ',')) {
+            $pl = $pidRaw.Trim()
+            if ($pl) {
+                $args += '-playlistID'
+                $args += $pl
+            }
+        }
+    }
+    if ($RateLimitKbps -gt 0) {
+        $args += '-ratelimit'
+        $args += "$RateLimitKbps"
+    }
+
+    $vid = ''
+    $url = ''
+    $exitCode = 1
+    try {
+        & $ExePath @args
+        $exitCode = $LASTEXITCODE
+        if (Test-Path -LiteralPath $metaOut -PathType Leaf) {
+            try {
+                $rawJson = Get-Content -LiteralPath $metaOut -Raw -Encoding UTF8
+                if (-not [string]::IsNullOrWhiteSpace($rawJson)) {
+                    $meta = $rawJson | ConvertFrom-Json
+                    if ($meta.id) { $vid = "$($meta.id)".Trim() }
+                    elseif ($meta.Id) { $vid = "$($meta.Id)".Trim() }
+                    if ($vid) { $url = "https://youtu.be/$vid" }
+                }
+            } catch { }
+        }
+    } finally {
+        if (Test-Path -LiteralPath $metaOut -PathType Leaf) {
+            Remove-Item -LiteralPath $metaOut -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    return [PSCustomObject]@{
+        Success  = ($exitCode -eq 0)
+        ExitCode = $exitCode
+        VideoId  = $vid
+        Url      = $url
+    }
+}
+
+function Show-YouTubeUpload {
+    if ([string]::IsNullOrWhiteSpace($script:Cfg.SourceDir) -or -not (Test-Path -LiteralPath $script:Cfg.SourceDir -PathType Container)) {
+        Write-Host "`n  Seleziona prima una cartella sorgente con [1]." -ForegroundColor Yellow
+        Wait-Enter
+        return
+    }
+
+    $forceReupload = $false
+    while ($true) {
+        $script:YtUploaderExe = Resolve-YtUploader
+        $secretsPath = Resolve-YtSecrets $script:YtUploaderExe
+        $tokenPath = Resolve-YtToken $secretsPath
+        $target = Get-YtUploadTarget
+        $isSrcRoot = ($target.Kind -eq 'source')
+        $videos = @(Get-YtVideoFiles $target.Dir $isSrcRoot)
+        $doneMap = Read-YtUploadLog $target.Dir
+
+        $pending = @()
+        $alreadyCount = 0
+        foreach ($v in $videos) {
+            $rel = Get-RelativePathFromRoot $target.Dir $v.FullName
+            $key = $rel.Replace('/', '\').ToLowerInvariant()
+            if ((-not $forceReupload) -and $doneMap.ContainsKey($key)) {
+                $alreadyCount++
+            } else {
+                $pending += $v
+            }
+        }
+
+        Clear-Host
+        Write-BoxTop
+        Write-BoxLine -Text "C A R I C A M E N T O   Y O U T U B E   (youtubeuploader)" -Align Center -Color Cyan
+        Write-BoxSep
+
+        if ($script:YtUploaderExe) {
+            $verTxt = if ($script:YtUploaderVer) { "v$($script:YtUploaderVer) " } else { '' }
+            Write-BoxBadgedLine -Label 'Binario' -Badge 'OK' -BadgeColor 'Green' -Detail ("{0}{1}" -f $verTxt, $script:YtUploaderExe) -DetailColor 'White'
+        } else {
+            Write-BoxBadgedLine -Label 'Binario' -Badge 'MANCANTE' -BadgeColor 'Red' -Detail 'Metti youtubeuploader.exe in tools\youtube\ (o imposta [C])' -DetailColor 'Yellow'
+        }
+
+        if ($secretsPath) {
+            Write-BoxBadgedLine -Label 'Secrets' -Badge 'OK' -BadgeColor 'Green' -Detail $secretsPath -DetailColor 'White'
+        } else {
+            Write-BoxBadgedLine -Label 'Secrets' -Badge 'MANCANTE' -BadgeColor 'Red' -Detail 'Metti client_secrets.json in tools\youtube\ (o imposta [C])' -DetailColor 'Yellow'
+        }
+
+        if (Test-Path -LiteralPath $tokenPath -PathType Leaf) {
+            $tokInfo = Get-Item -LiteralPath $tokenPath -ErrorAction SilentlyContinue
+            $tokDate = if ($tokInfo) { $tokInfo.LastWriteTime.ToString('yyyy-MM-dd HH:mm') } else { '' }
+            Write-BoxBadgedLine -Label 'Token' -Badge 'PRESENTE' -BadgeColor 'Green' -Detail ("{0} ({1})" -f $tokenPath, $tokDate) -DetailColor 'Gray'
+        } else {
+            Write-BoxBadgedLine -Label 'Token' -Badge 'DA CREARE' -BadgeColor 'Yellow' -Detail ("Verra' generato via browser al primo upload ({0})" -f $tokenPath) -DetailColor 'Gray'
+        }
+
+        $srcModeLbl = switch ($script:Cfg.YtSourceMode) {
+            'out'    { 'Solo OutDir' }
+            'source' { 'Solo SourceDir' }
+            default  { 'Auto (OutDir -> SourceDir)' }
+        }
+        $targetLbl = if ($target.Kind -eq 'out') { 'OutDir' } else { 'SourceDir' }
+        Write-BoxBadgedLine -Label 'Sorgente' -Badge $targetLbl -BadgeColor $(if ($target.Exists) { 'Cyan' } else { 'Yellow' }) -Detail ("{0} ({1} video, {2} da caricare)" -f $target.Dir, $videos.Count, $pending.Count) -DetailColor 'White'
+
+        Write-BoxSep
+        Write-BoxLine -Text ("   [S] Modalita' sorgente  : {0}" -f $srcModeLbl) -Color White
+        Write-BoxLine -Text ("   [T] Template titolo     : {0}" -f $script:Cfg.YtTitleTemplate) -Color White
+        if ($videos.Count -gt 0) {
+            $sampleTitle = Expand-YtTemplate $script:Cfg.YtTitleTemplate $videos[0] 1
+            Write-BoxLine -Text ("       Anteprima (1o file) : {0}" -f $sampleTitle) -Color Green
+        }
+        $descShow = if ([string]::IsNullOrEmpty($script:Cfg.YtDescription)) { '(vuota)' } else { $script:Cfg.YtDescription }
+        Write-BoxLine -Text ("   [D] Template descrizione: {0}" -f $descShow) -Color White
+        Write-BoxLine -Text ("   [P] Privacy             : {0}" -f $script:Cfg.YtPrivacy) -Color $(if ($script:Cfg.YtPrivacy -eq 'public') { 'Yellow' } else { 'White' })
+        $plShow = if ([string]::IsNullOrWhiteSpace($script:Cfg.YtPlaylistId)) { '(nessuna)' } else { $script:Cfg.YtPlaylistId }
+        Write-BoxLine -Text ("   [L] Playlist ID         : {0}" -f $plShow) -Color White
+        $rateShow = if ([int]$script:Cfg.YtRateLimitKbps -gt 0) { "$($script:Cfg.YtRateLimitKbps) Kbps" } else { 'Illimitato' }
+        Write-BoxLine -Text ("   [B] Limite banda        : {0}   |   [W] Pausa tra upload: {1}s" -f $rateShow, $script:Cfg.YtDelaySec) -Color White
+        Write-BoxLine -Text ("   [N] Notifica iscritti   : {0}   |   [F] Forza re-upload: {1}" -f (Format-OnOff ([bool]$script:Cfg.YtNotify)), (Format-OnOff $forceReupload)) -Color White
+        Write-BoxLine -Text  "   [C] Configura percorsi (binario / client_secrets.json / request.token)" -Color Gray
+        Write-BoxLine -Text  "   [X] Elimina request.token (forza nuovo login OAuth)" -Color Yellow
+        Write-BoxSep
+        Write-BoxTwoCol -Left ("   [A] Avvia upload ({0} video)" -f $pending.Count) -Right "[0] Salva e torna  " -LeftColor $(if ($pending.Count -gt 0 -and $script:YtUploaderExe -and $secretsPath) { 'Green' } else { 'DarkGray' }) -RightColor Cyan
+        Write-BoxBottom
+
+        $ch = (Read-BoxPrompt "Scelta").ToUpperInvariant()
+        switch ($ch) {
+            'S' {
+                $script:Cfg.YtSourceMode = switch ($script:Cfg.YtSourceMode) {
+                    'auto'   { 'out' }
+                    'out'    { 'source' }
+                    default  { 'auto' }
+                }
+                Save-Config
+            }
+            'T' {
+                Write-Host "`n  Segnaposto: {nome}, {file}, {data}, {data0}, {YYYY-MM-DD}, {DD-MM-YYYY}, {nn}" -ForegroundColor DarkCyan
+                $val = Read-Default 'Template titolo' $script:Cfg.YtTitleTemplate
+                if (-not [string]::IsNullOrWhiteSpace($val)) {
+                    $script:Cfg.YtTitleTemplate = $val
+                    Save-Config
+                }
+            }
+            'D' {
+                Write-Host "`n  Segnaposto: {nome}, {file}, {data}, {YYYY-MM-DD}, {nn}  |  '-' = svuota" -ForegroundColor DarkCyan
+                $inDesc = Read-Host ("  Template descrizione [{0}]" -f $script:Cfg.YtDescription)
+                if ($inDesc -eq '-') { $script:Cfg.YtDescription = '' }
+                elseif (-not [string]::IsNullOrEmpty($inDesc)) { $script:Cfg.YtDescription = $inDesc }
+                Save-Config
+            }
+            'P' {
+                $pv = (Read-Default 'Privacy (private/unlisted/public)' $script:Cfg.YtPrivacy).ToLowerInvariant()
+                if ($pv -in @('private', 'unlisted', 'public')) {
+                    $script:Cfg.YtPrivacy = $pv
+                    Save-Config
+                }
+            }
+            'L' {
+                $inPl = Read-Host ("  Playlist ID (separati da virgola, '-' = svuota) [{0}]" -f $script:Cfg.YtPlaylistId)
+                if ($inPl -eq '-') { $script:Cfg.YtPlaylistId = '' }
+                elseif (-not [string]::IsNullOrWhiteSpace($inPl)) { $script:Cfg.YtPlaylistId = $inPl.Trim() }
+                Save-Config
+            }
+            'B' {
+                $script:Cfg.YtRateLimitKbps = Read-IntRange 'Limite banda Kbps (0 = illimitato)' ([int]$script:Cfg.YtRateLimitKbps) 0 1000000
+                Save-Config
+            }
+            'W' {
+                $script:Cfg.YtDelaySec = Read-IntRange 'Pausa tra upload (secondi)' ([int]$script:Cfg.YtDelaySec) 0 600
+                Save-Config
+            }
+            'N' {
+                $script:Cfg.YtNotify = -not [bool]$script:Cfg.YtNotify
+                Save-Config
+            }
+            'F' {
+                $forceReupload = -not $forceReupload
+            }
+            'C' {
+                Write-Host "`n  Invio = mantieni attuale  |  '-' = torna ad auto-detect" -ForegroundColor DarkCyan
+                $p1 = (Read-Host ("  Percorso youtubeuploader.exe [{0}]" -f $script:Cfg.YtUploaderPath)).Trim().Trim('"').Trim("'")
+                if ($p1 -eq '-') { $script:Cfg.YtUploaderPath = '' } elseif ($p1) { $script:Cfg.YtUploaderPath = $p1 }
+                $p2 = (Read-Host ("  Percorso client_secrets.json [{0}]" -f $script:Cfg.YtSecretsPath)).Trim().Trim('"').Trim("'")
+                if ($p2 -eq '-') { $script:Cfg.YtSecretsPath = '' } elseif ($p2) { $script:Cfg.YtSecretsPath = $p2 }
+                $p3 = (Read-Host ("  Percorso request.token [{0}]" -f $script:Cfg.YtTokenPath)).Trim().Trim('"').Trim("'")
+                if ($p3 -eq '-') { $script:Cfg.YtTokenPath = '' } elseif ($p3) { $script:Cfg.YtTokenPath = $p3 }
+                Save-Config
+            }
+            'X' {
+                if (Test-Path -LiteralPath $tokenPath -PathType Leaf) {
+                    $ans = (Read-Host ("  Eliminare {0}? (s/N)" -f $tokenPath)).Trim().ToLowerInvariant()
+                    if ($ans -in @('s', 'si', 'y', 'yes')) {
+                        Remove-Item -LiteralPath $tokenPath -Force -ErrorAction SilentlyContinue
+                        Write-Host "  Token rimosso: al prossimo upload verra' richiesto il login OAuth nel browser." -ForegroundColor Green
+                        Wait-Enter
+                    }
+                } else {
+                    Write-Host "  Nessun request.token trovato da eliminare." -ForegroundColor Yellow
+                    Wait-Enter
+                }
+            }
+            'A' {
+                if (-not $script:YtUploaderExe) {
+                    Write-Host "`n  ERRORE: youtubeuploader.exe non trovato. Mettilo in tools\youtube\ o imposta [C]." -ForegroundColor Red
+                    Wait-Enter
+                    continue
+                }
+                if (-not $secretsPath) {
+                    Write-Host "`n  ERRORE: client_secrets.json non trovato. Mettilo in tools\youtube\ o imposta [C]." -ForegroundColor Red
+                    Wait-Enter
+                    continue
+                }
+                if ($pending.Count -eq 0) {
+                    Write-Host "`n  Nessun video da caricare (trovati $($videos.Count), gia' caricati $alreadyCount)." -ForegroundColor Yellow
+                    Wait-Enter
+                    continue
+                }
+
+                Write-Host ("`n  Coda upload ({0} video, {1} saltati da {2}):" -f $pending.Count, $alreadyCount, $script:YtLogFileName) -ForegroundColor Cyan
+                $previewLimit = [math]::Min(10, $pending.Count)
+                for ($i = 0; $i -lt $previewLimit; $i++) {
+                    $pvTitle = Expand-YtTemplate $script:Cfg.YtTitleTemplate $pending[$i] ($i + 1)
+                    Write-Host ("   {0,2}. {1}  ->  ""{2}""" -f ($i + 1), $pending[$i].Name, $pvTitle) -ForegroundColor White
+                }
+                if ($pending.Count -gt $previewLimit) {
+                    Write-Host ("   ... e altri {0} file." -f ($pending.Count - $previewLimit)) -ForegroundColor DarkGray
+                }
+                if (-not (Test-Path -LiteralPath $tokenPath -PathType Leaf)) {
+                    Write-Host "`n  Nota: primo login OAuth - youtubeuploader aprira' il browser (porta locale 8080)." -ForegroundColor Yellow
+                }
+                $confirm = (Read-Host ("`n  Confermi il caricamento su YouTube ({0})? (s/N)" -f $script:Cfg.YtPrivacy)).Trim().ToLowerInvariant()
+                if ($confirm -notin @('s', 'si', 'y', 'yes')) {
+                    Write-Host "  Upload annullato." -ForegroundColor Gray
+                    Wait-Enter
+                    continue
+                }
+
+                $okCount = 0
+                $errCount = 0
+                $uploadedUrls = @()
+                for ($i = 0; $i -lt $pending.Count; $i++) {
+                    $vf = $pending[$i]
+                    $relPath = Get-RelativePathFromRoot $target.Dir $vf.FullName
+                    $vTitle = Expand-YtTemplate $script:Cfg.YtTitleTemplate $vf ($i + 1)
+                    $vDesc = Expand-YtTemplate $script:Cfg.YtDescription $vf ($i + 1)
+
+                    Write-Host ""
+                    Write-CenteredProgress ($i + 1) $pending.Count $vf.Name
+                    Write-Host ("  Titolo : {0}" -f $vTitle) -ForegroundColor DarkCyan
+
+                    $res = Invoke-YouTubeUpload `
+                        -ExePath $script:YtUploaderExe `
+                        -FilePath $vf.FullName `
+                        -Title $vTitle `
+                        -Description $vDesc `
+                        -Privacy $script:Cfg.YtPrivacy `
+                        -SecretsPath $secretsPath `
+                        -TokenPath $tokenPath `
+                        -PlaylistIds $script:Cfg.YtPlaylistId `
+                        -RateLimitKbps ([int]$script:Cfg.YtRateLimitKbps) `
+                        -Notify ([bool]$script:Cfg.YtNotify)
+
+                    $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss', $script:Inv)
+                    if ($res.Success) {
+                        $okCount++
+                        if ($res.Url) { $uploadedUrls += ("{0} -> {1}" -f $vf.Name, $res.Url) }
+                        Write-Host ("  OK: {0} {1}" -f $vf.Name, $(if ($res.Url) { "($($res.Url))" } else { '' })) -ForegroundColor Green
+                        Append-YtUploadLog $target.Dir ([pscustomobject]@{
+                            Timestamp    = $ts
+                            File         = $vf.Name
+                            RelativePath = $relPath
+                            Title        = $vTitle
+                            Privacy      = $script:Cfg.YtPrivacy
+                            Status       = 'OK'
+                            VideoId      = $res.VideoId
+                            Url          = $res.Url
+                            Note         = ''
+                        })
+                    } else {
+                        $errCount++
+                        Write-Host ("  ERRORE: {0} (exit code {1})" -f $vf.Name, $res.ExitCode) -ForegroundColor Red
+                        Append-YtUploadLog $target.Dir ([pscustomobject]@{
+                            Timestamp    = $ts
+                            File         = $vf.Name
+                            RelativePath = $relPath
+                            Title        = $vTitle
+                            Privacy      = $script:Cfg.YtPrivacy
+                            Status       = 'ERRORE'
+                            VideoId      = ''
+                            Url          = ''
+                            Note         = ("exit code {0}" -f $res.ExitCode)
+                        })
+                    }
+
+                    if ($i -lt ($pending.Count - 1) -and [int]$script:Cfg.YtDelaySec -gt 0) {
+                        Write-Host ("  Pausa {0}s..." -f $script:Cfg.YtDelaySec) -ForegroundColor DarkGray
+                        Start-Sleep -Seconds ([int]$script:Cfg.YtDelaySec)
+                    }
+                }
+
+                Write-Host "`n  ============================================================" -ForegroundColor Cyan
+                Write-Host ("  Riepilogo upload: {0} OK  |  {1} errori  |  Log: {2}" -f $okCount, $errCount, (Join-Path $target.Dir $script:YtLogFileName)) -ForegroundColor $(if ($errCount -gt 0) { 'Yellow' } else { 'Green' })
+                foreach ($u in $uploadedUrls) {
+                    Write-Host ("   - {0}" -f $u) -ForegroundColor Gray
+                }
+                Wait-Enter
+            }
+            '0' {
+                Save-Config
+                return
+            }
+        }
+    }
+}
+
 function Show-SettingsMenu {
     while ($true) {
         Clear-Host
@@ -4012,6 +4547,20 @@ function Show-MainMenu {
                        else { "$($aSpec.Label) $($script:Cfg.OpusBitrate) kb/s $b $layBadge $b Cover $(Format-OnOff $script:Cfg.OpusCover)$delBadge" }
         Write-BoxBadgedLine -Label 'Audio' -Badge $audioBadge -BadgeColor $audioBadgeCol -Detail $audioDetail
 
+        # Status badge 6: YouTube
+        $ytSec = Resolve-YtSecrets $script:YtUploaderExe
+        $ytBadge = if (-not $script:YtUploaderExe) { 'NO' } elseif (-not $ytSec) { 'NO SECRETS' } else { 'OK' }
+        $ytBadgeCol = if (-not $script:YtUploaderExe) { 'DarkGray' } elseif (-not $ytSec) { 'Yellow' } else { 'Green' }
+        $ytDetail = if (-not $script:YtUploaderExe) {
+            "youtubeuploader non trovato (opzionale: usa tools\youtube\)"
+        } elseif (-not $ytSec) {
+            "client_secrets.json mancante (mettilo in tools\youtube\)"
+        } else {
+            $ytV = if ($script:YtUploaderVer) { "v$($script:YtUploaderVer) " } else { '' }
+            "youtubeuploader ${ytV}($($script:Cfg.YtPrivacy), sorgente $($script:Cfg.YtSourceMode))"
+        }
+        Write-BoxBadgedLine -Label 'YouTube' -Badge $ytBadge -BadgeColor $ytBadgeCol -Detail $ytDetail
+
         Write-BoxSep
         Write-BoxLine -Text "  CARTELLA E ANALISI" -Color DarkCyan
         Write-BoxLine -Text "   [1] Scegli cartella sorgente (trascina o premi Invio per sfogliare)" -Color White
@@ -4025,6 +4574,7 @@ function Show-MainMenu {
         Write-BoxLine -Text "   [11] Test qualita' su un VIDEO (confronto di piu' valori CQ/CRF)" -Color White
         Write-BoxLine -Text "   [12] Master colorato (applica LUT alta qualita', cartella colored)" -Color White
         Write-BoxLine -Text "   [13] Gestisci LUT 3D .cube (attiva/disattiva o scegli file)" -Color Yellow
+        Write-BoxLine -Text "   [15] Carica VIDEO su YouTube (youtubeuploader, log + resume)" -Color White
 
         Write-BoxLine -Text "  FOTO (JPEG + SSIM)" -Color DarkCyan
         Write-BoxLine -Text "   [7] Comprimi FOTO JPEG (+ verifica SSIM e metadati + retry)" -Color White
@@ -4049,6 +4599,7 @@ function Show-MainMenu {
             '12' { Start-Batch 'master' }
             '13' { Select-Lut }
             '14' { Show-BulkRename }
+            '15' { Show-YouTubeUpload }
             '6'  { Show-SettingsMenu }
             '7'  { Start-Batch 'full' 'photo' }
             '8'  { Start-Batch 'verify' 'photo' }

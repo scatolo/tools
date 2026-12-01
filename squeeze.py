@@ -118,7 +118,18 @@ cfg = {
     'OpusCoverExts': ['.jpg', '.jpeg', '.png'],
     'RenameHead': '',
     'RenameTail': '',
-    'RenameDayCutoffHour': 0
+    'RenameDayCutoffHour': 0,
+    'YtUploaderPath': '',
+    'YtSecretsPath': '',
+    'YtTokenPath': '',
+    'YtPrivacy': 'private',
+    'YtTitleTemplate': '{nome}',
+    'YtDescription': '{nome}',
+    'YtPlaylistId': '',
+    'YtRateLimitKbps': 0,
+    'YtDelaySec': 5,
+    'YtNotify': False,
+    'YtSourceMode': 'auto'
 }
 
 def import_config():
@@ -159,6 +170,28 @@ def import_config():
         except (TypeError, ValueError):
             cut_h = 0
         cfg['RenameDayCutoffHour'] = max(0, min(12, cut_h))
+        if cfg.get('YtPrivacy') not in ('private', 'unlisted', 'public'):
+            cfg['YtPrivacy'] = 'private'
+        if cfg.get('YtSourceMode') not in ('auto', 'out', 'source'):
+            cfg['YtSourceMode'] = 'auto'
+        cfg['YtUploaderPath'] = str(cfg.get('YtUploaderPath') or '')
+        cfg['YtSecretsPath'] = str(cfg.get('YtSecretsPath') or '')
+        cfg['YtTokenPath'] = str(cfg.get('YtTokenPath') or '')
+        t_tpl = str(cfg.get('YtTitleTemplate') or '').strip()
+        cfg['YtTitleTemplate'] = t_tpl if t_tpl else '{nome}'
+        cfg['YtDescription'] = str(cfg.get('YtDescription')) if cfg.get('YtDescription') is not None else '{nome}'
+        cfg['YtPlaylistId'] = str(cfg.get('YtPlaylistId') or '')
+        try:
+            yt_rate = int(cfg.get('YtRateLimitKbps', 0))
+            cfg['YtRateLimitKbps'] = yt_rate if yt_rate >= 0 else 0
+        except (TypeError, ValueError):
+            cfg['YtRateLimitKbps'] = 0
+        try:
+            yt_delay = int(cfg.get('YtDelaySec', 5))
+            cfg['YtDelaySec'] = yt_delay if yt_delay >= 0 else 5
+        except (TypeError, ValueError):
+            cfg['YtDelaySec'] = 5
+        cfg['YtNotify'] = bool(cfg.get('YtNotify', False))
     except Exception:
         return
     if path != config_path:
@@ -443,16 +476,73 @@ has_ffmpeg = False
 magick_exe = None
 magick_ssim = False
 exiftool_exe = None
+yt_uploader_exe = None
+yt_uploader_ver = ''
+
+def resolve_yt_uploader():
+    cands = []
+    cfg_path = str(cfg.get('YtUploaderPath') or '').strip().strip('"').strip("'")
+    if cfg_path:
+        cands.append(cfg_path)
+    bin_name = 'youtubeuploader.exe' if os.name == 'nt' else 'youtubeuploader'
+    cands.append(str(script_dir / 'youtube' / bin_name))
+    cands.append(str(script_dir / bin_name))
+    which_bin = shutil.which('youtubeuploader')
+    if which_bin:
+        cands.append(which_bin)
+    if os.name == 'nt':
+        cands.append(r'C:\Users\thoma\Videos\uploader\youtubeuploader.exe')
+    else:
+        cands.append('/usr/local/bin/youtubeuploader')
+        cands.append(str(Path.home() / '.local' / 'bin' / 'youtubeuploader'))
+    for c in cands:
+        if c and os.path.isfile(c):
+            return c
+    return None
+
+def resolve_yt_secrets(uploader_exe=None):
+    cands = []
+    cfg_path = str(cfg.get('YtSecretsPath') or '').strip().strip('"').strip("'")
+    if cfg_path:
+        cands.append(cfg_path)
+    cands.append(str(script_dir / 'youtube' / 'client_secrets.json'))
+    cands.append(str(script_dir / 'client_secrets.json'))
+    if uploader_exe:
+        cands.append(str(Path(uploader_exe).parent / 'client_secrets.json'))
+    cands.append(str(Path.home() / '.config' / 'youtubeuploader' / 'client_secrets.json'))
+    for c in cands:
+        if c and os.path.isfile(c):
+            return c
+    return None
+
+def resolve_yt_token(secrets_path=None):
+    cfg_path = str(cfg.get('YtTokenPath') or '').strip().strip('"').strip("'")
+    if cfg_path:
+        return cfg_path
+    if secrets_path:
+        return str(Path(secrets_path).parent / 'request.token')
+    return str(script_dir / 'youtube' / 'request.token')
 
 def test_tools():
-    global has_ffmpeg, has_x265, has_vmaf, has_lut3d, nvenc_works, qsv_works, has_opus, has_mp3, has_aac, magick_exe, magick_ssim, exiftool_exe
+    global has_ffmpeg, has_x265, has_vmaf, has_lut3d, nvenc_works, qsv_works, has_opus, has_mp3, has_aac, magick_exe, magick_ssim, exiftool_exe, yt_uploader_exe, yt_uploader_ver
     
     has_ffmpeg = bool(shutil.which('ffmpeg') and shutil.which('ffprobe'))
     magick_exe = shutil.which('magick')
     exiftool_exe = shutil.which('exiftool')
+    yt_uploader_exe = resolve_yt_uploader()
+    yt_uploader_ver = ''
+    if yt_uploader_exe:
+        try:
+            vres = subprocess.run([yt_uploader_exe, '-version'], capture_output=True, text=True, encoding='utf-8', errors='replace')
+            vout = (vres.stdout or '') + (vres.stderr or '')
+            m_ver = re.search(r'([0-9]+\.[0-9]+(?:\.[0-9]+)?)', vout)
+            if m_ver:
+                yt_uploader_ver = m_ver.group(1)
+        except Exception:
+            pass
 
-    if not has_ffmpeg and not magick_exe:
-        print_color("ERRORE: ne' ffmpeg/ffprobe ne' ImageMagick (magick) trovati nel PATH.", RED)
+    if not has_ffmpeg and not magick_exe and not yt_uploader_exe:
+        print_color("ERRORE: ne' ffmpeg/ffprobe, ne' ImageMagick (magick), ne' youtubeuploader trovati nel PATH.", RED)
         return False
 
     if has_ffmpeg:
@@ -3670,6 +3760,422 @@ def show_bulk_rename():
             wait_enter()
             return
 
+# ----------------------------------------------------------------------------
+#  UPLOAD YOUTUBE ([15]) - wrapper isolato su porjo/youtubeuploader
+# ----------------------------------------------------------------------------
+YT_DEFAULT_EXTS = {'.mp4', '.mov', '.mkv', '.avi', '.m4v', '.webm'}
+YT_LOG_FILENAME = 'youtube_uploads.csv'
+YT_LOG_COLS = ['Timestamp', 'File', 'RelativePath', 'Title', 'Privacy', 'Status', 'VideoId', 'Url', 'Note']
+
+def get_yt_video_files(target_dir, is_source_root):
+    if not target_dir or not os.path.isdir(target_dir):
+        return []
+    tpath = Path(target_dir)
+    exts = set(YT_DEFAULT_EXTS)
+    for e in cfg.get('Extensions', []):
+        le = str(e).lower()
+        if le:
+            exts.add(le)
+    excl = get_rename_exclude_dirs() if is_source_root else []
+    iterator = tpath.rglob('*') if cfg.get('Recurse') else tpath.iterdir()
+    files = []
+    for f in iterator:
+        if not f.is_file():
+            continue
+        if f.suffix.lower() == '.part':
+            continue
+        if f.suffix.lower() not in exts:
+            continue
+        if excl and any(is_under(f, d) for d in excl):
+            continue
+        files.append(f)
+    files.sort()
+    return files
+
+def get_yt_upload_target():
+    src_dir = str(cfg.get('SourceDir') or '').strip()
+    out_dir = get_out_dir()
+    mode = str(cfg.get('YtSourceMode') or 'auto').lower()
+    if mode not in ('auto', 'out', 'source'):
+        mode = 'auto'
+    if mode == 'out':
+        return {'Dir': out_dir, 'Kind': 'out', 'Exists': bool(out_dir and os.path.isdir(out_dir))}
+    if mode == 'source':
+        return {'Dir': src_dir, 'Kind': 'source', 'Exists': bool(src_dir and os.path.isdir(src_dir))}
+    if out_dir and os.path.isdir(out_dir):
+        if get_yt_video_files(out_dir, False):
+            return {'Dir': out_dir, 'Kind': 'out', 'Exists': True}
+    return {'Dir': src_dir, 'Kind': 'source', 'Exists': bool(src_dir and os.path.isdir(src_dir))}
+
+def expand_yt_template(template, file_path, index):
+    if not template:
+        return ''
+    p = Path(file_path)
+    dt, _src, has_time = get_file_media_date(p)
+    cutoff = int(cfg.get('RenameDayCutoffHour') or 0)
+    if cutoff > 0 and has_time and dt.hour < cutoff:
+        dt = dt - timedelta(days=1)
+    expanded = expand_rename_template(template, dt, index)
+    expanded = expanded.replace('{nome}', p.stem).replace('{file}', p.name)
+    return expanded.strip()
+
+def read_yt_upload_log(target_dir):
+    done_map = {}
+    if not target_dir:
+        return done_map
+    log_path = Path(target_dir) / YT_LOG_FILENAME
+    if not log_path.is_file():
+        return done_map
+    try:
+        with open(log_path, 'r', encoding='utf-8-sig', newline='') as f:
+            reader = csv.DictReader(f)
+            for r in reader:
+                if not r:
+                    continue
+                if str(r.get('Status') or '').strip().upper() != 'OK':
+                    continue
+                rel = str(r.get('RelativePath') or r.get('File') or '').strip()
+                if not rel:
+                    continue
+                key = rel.replace('\\', '/').lower()
+                done_map[key] = r
+    except Exception:
+        pass
+    return done_map
+
+def append_yt_upload_log(target_dir, row):
+    if not target_dir or not row:
+        return
+    log_path = os.path.join(target_dir, YT_LOG_FILENAME)
+    append_batch_log_row(log_path, YT_LOG_COLS, row)
+
+def invoke_youtube_upload(exe_path, file_path, title, description, privacy, secrets_path, token_path, playlist_ids='', rate_limit_kbps=0, notify=False):
+    p = Path(file_path)
+    if not str(title or '').strip():
+        title = p.stem
+    tok_parent = Path(token_path).parent
+    if tok_parent and not tok_parent.exists():
+        tok_parent.mkdir(parents=True, exist_ok=True)
+    if os.name != 'nt' and not os.access(exe_path, os.X_OK):
+        try:
+            os.chmod(exe_path, os.stat(exe_path).st_mode | 0o111)
+        except Exception:
+            pass
+
+    fd, meta_out = tempfile.mkstemp(prefix='squeeze_yt_', suffix='.json')
+    os.close(fd)
+    notify_str = 'true' if notify else 'false'
+    cmd = [
+        exe_path,
+        '-filename', str(file_path),
+        '-title', title,
+        '-description', description,
+        '-privacy', privacy,
+        '-secrets', secrets_path,
+        '-cache', token_path,
+        f'-notify={notify_str}',
+        '-metaJSONout', meta_out,
+    ]
+    if playlist_ids:
+        for raw_pl in str(playlist_ids).split(','):
+            pl = raw_pl.strip()
+            if pl:
+                cmd.extend(['-playlistID', pl])
+    if int(rate_limit_kbps or 0) > 0:
+        cmd.extend(['-ratelimit', str(int(rate_limit_kbps))])
+
+    vid = ''
+    url = ''
+    exit_code = 1
+    try:
+        res = subprocess.run(cmd)
+        exit_code = res.returncode
+        if os.path.isfile(meta_out):
+            try:
+                with open(meta_out, 'r', encoding='utf-8-sig') as mf:
+                    raw_txt = mf.read().strip()
+                if raw_txt:
+                    meta = json.loads(raw_txt)
+                    vid = str(meta.get('id') or meta.get('Id') or '').strip()
+                    if vid:
+                        url = f"https://youtu.be/{vid}"
+            except Exception:
+                pass
+    finally:
+        if os.path.isfile(meta_out):
+            try:
+                os.remove(meta_out)
+            except Exception:
+                pass
+
+    return {
+        'Success': (exit_code == 0),
+        'ExitCode': exit_code,
+        'VideoId': vid,
+        'Url': url,
+    }
+
+def show_youtube_upload():
+    global yt_uploader_exe
+    if not cfg.get('SourceDir') or not os.path.isdir(cfg['SourceDir']):
+        print_color("\n  Seleziona prima una cartella sorgente con [1].", YELLOW)
+        wait_enter()
+        return
+
+    force_reupload = False
+    while True:
+        yt_uploader_exe = resolve_yt_uploader()
+        secrets_path = resolve_yt_secrets(yt_uploader_exe)
+        token_path = resolve_yt_token(secrets_path)
+        target = get_yt_upload_target()
+        is_src_root = (target['Kind'] == 'source')
+        videos = get_yt_video_files(target['Dir'], is_src_root)
+        done_map = read_yt_upload_log(target['Dir'])
+
+        pending = []
+        already_count = 0
+        for v in videos:
+            rel = get_relative_path_from_root(target['Dir'], str(v))
+            key = rel.replace('\\', '/').lower()
+            if (not force_reupload) and (key in done_map):
+                already_count += 1
+            else:
+                pending.append(v)
+
+        clear_screen()
+        write_box_top()
+        write_box_line("C A R I C A M E N T O   Y O U T U B E   (youtubeuploader)", align="Center", color=CYAN)
+        write_box_sep()
+
+        if yt_uploader_exe:
+            ver_txt = f"v{yt_uploader_ver} " if yt_uploader_ver else ''
+            write_box_badged_line('Binario', 'OK', GREEN, f"{ver_txt}{yt_uploader_exe}", detail_color=RESET)
+        else:
+            hint_bin = 'youtubeuploader.exe' if os.name == 'nt' else 'youtubeuploader'
+            write_box_badged_line('Binario', 'MANCANTE', RED, f"Metti {hint_bin} in tools/youtube/ (o imposta [C])", detail_color=YELLOW)
+
+        if secrets_path:
+            write_box_badged_line('Secrets', 'OK', GREEN, secrets_path, detail_color=RESET)
+        else:
+            write_box_badged_line('Secrets', 'MANCANTE', RED, "Metti client_secrets.json in tools/youtube/ (o imposta [C])", detail_color=YELLOW)
+
+        if os.path.isfile(token_path):
+            try:
+                tok_dt = datetime.fromtimestamp(os.path.getmtime(token_path)).strftime('%Y-%m-%d %H:%M')
+            except Exception:
+                tok_dt = ''
+            write_box_badged_line('Token', 'PRESENTE', GREEN, f"{token_path} ({tok_dt})", detail_color=GRAY)
+        else:
+            write_box_badged_line('Token', 'DA CREARE', YELLOW, f"Verra' generato via browser al primo upload ({token_path})", detail_color=GRAY)
+
+        mode_map = {'out': 'Solo OutDir', 'source': 'Solo SourceDir', 'auto': 'Auto (OutDir -> SourceDir)'}
+        src_mode_lbl = mode_map.get(cfg['YtSourceMode'], 'Auto (OutDir -> SourceDir)')
+        target_lbl = 'OutDir' if target['Kind'] == 'out' else 'SourceDir'
+        write_box_badged_line('Sorgente', target_lbl, CYAN if target['Exists'] else YELLOW, f"{target['Dir']} ({len(videos)} video, {len(pending)} da caricare)", detail_color=RESET)
+
+        write_box_sep()
+        write_box_line(f"   [S] Modalita' sorgente  : {src_mode_lbl}")
+        write_box_line(f"   [T] Template titolo     : {cfg['YtTitleTemplate']}")
+        if videos:
+            sample_title = expand_yt_template(cfg['YtTitleTemplate'], videos[0], 1)
+            write_box_line(f"       Anteprima (1o file) : {sample_title}", color=GREEN)
+        desc_show = cfg['YtDescription'] if cfg['YtDescription'] else '(vuota)'
+        write_box_line(f"   [D] Template descrizione: {desc_show}")
+        write_box_line(f"   [P] Privacy             : {cfg['YtPrivacy']}", color=YELLOW if cfg['YtPrivacy'] == 'public' else RESET)
+        pl_show = cfg['YtPlaylistId'] if str(cfg['YtPlaylistId']).strip() else '(nessuna)'
+        write_box_line(f"   [L] Playlist ID         : {pl_show}")
+        rate_show = f"{cfg['YtRateLimitKbps']} Kbps" if int(cfg['YtRateLimitKbps']) > 0 else 'Illimitato'
+        write_box_line(f"   [B] Limite banda        : {rate_show}   |   [W] Pausa tra upload: {cfg['YtDelaySec']}s")
+        write_box_line(f"   [N] Notifica iscritti   : {format_on_off(bool(cfg['YtNotify']))}   |   [F] Forza re-upload: {format_on_off(force_reupload)}")
+        write_box_line("   [C] Configura percorsi (binario / client_secrets.json / request.token)", color=GRAY)
+        write_box_line("   [X] Elimina request.token (forza nuovo login OAuth)", color=YELLOW)
+        write_box_sep()
+        can_run = bool(pending and yt_uploader_exe and secrets_path)
+        write_box_two_col(f"   [A] Avvia upload ({len(pending)} video)", "[0] Salva e torna  ", left_color=GREEN if can_run else GRAY, right_color=CYAN)
+        write_box_bottom()
+
+        ch = read_box_prompt("Scelta").upper()
+        if ch == 'S':
+            nxt = {'auto': 'out', 'out': 'source', 'source': 'auto'}
+            cfg['YtSourceMode'] = nxt.get(cfg['YtSourceMode'], 'auto')
+            save_config()
+        elif ch == 'T':
+            print_color("\n  Segnaposto: {nome}, {file}, {data}, {data0}, {YYYY-MM-DD}, {DD-MM-YYYY}, {nn}", CYAN)
+            val = read_default('Template titolo', cfg['YtTitleTemplate'])
+            if str(val).strip():
+                cfg['YtTitleTemplate'] = val
+                save_config()
+        elif ch == 'D':
+            print_color("\n  Segnaposto: {nome}, {file}, {data}, {YYYY-MM-DD}, {nn}  |  '-' = svuota", CYAN)
+            try:
+                in_desc = input(f"  Template descrizione [{cfg['YtDescription']}]: ")
+            except (EOFError, KeyboardInterrupt):
+                continue
+            if in_desc == '-':
+                cfg['YtDescription'] = ''
+            elif in_desc != '':
+                cfg['YtDescription'] = in_desc
+            save_config()
+        elif ch == 'P':
+            pv = read_default('Privacy (private/unlisted/public)', cfg['YtPrivacy']).lower()
+            if pv in ('private', 'unlisted', 'public'):
+                cfg['YtPrivacy'] = pv
+                save_config()
+        elif ch == 'L':
+            try:
+                in_pl = input(f"  Playlist ID (separati da virgola, '-' = svuota) [{cfg['YtPlaylistId']}]: ")
+            except (EOFError, KeyboardInterrupt):
+                continue
+            if in_pl == '-':
+                cfg['YtPlaylistId'] = ''
+            elif in_pl.strip():
+                cfg['YtPlaylistId'] = in_pl.strip()
+            save_config()
+        elif ch == 'B':
+            cfg['YtRateLimitKbps'] = read_int_range('Limite banda Kbps (0 = illimitato)', int(cfg['YtRateLimitKbps']), 0, 1000000)
+            save_config()
+        elif ch == 'W':
+            cfg['YtDelaySec'] = read_int_range('Pausa tra upload (secondi)', int(cfg['YtDelaySec']), 0, 600)
+            save_config()
+        elif ch == 'N':
+            cfg['YtNotify'] = not bool(cfg['YtNotify'])
+            save_config()
+        elif ch == 'F':
+            force_reupload = not force_reupload
+        elif ch == 'C':
+            print_color("\n  Invio = mantieni attuale  |  '-' = torna ad auto-detect", CYAN)
+            try:
+                p1 = input(f"  Percorso youtubeuploader [{cfg['YtUploaderPath']}]: ").strip().strip('"').strip("'")
+                if p1 == '-': cfg['YtUploaderPath'] = ''
+                elif p1: cfg['YtUploaderPath'] = p1
+                p2 = input(f"  Percorso client_secrets.json [{cfg['YtSecretsPath']}]: ").strip().strip('"').strip("'")
+                if p2 == '-': cfg['YtSecretsPath'] = ''
+                elif p2: cfg['YtSecretsPath'] = p2
+                p3 = input(f"  Percorso request.token [{cfg['YtTokenPath']}]: ").strip().strip('"').strip("'")
+                if p3 == '-': cfg['YtTokenPath'] = ''
+                elif p3: cfg['YtTokenPath'] = p3
+            except (EOFError, KeyboardInterrupt):
+                continue
+            save_config()
+        elif ch == 'X':
+            if os.path.isfile(token_path):
+                try:
+                    ans = input(f"  Eliminare {token_path}? (s/N): ").strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    continue
+                if ans in ('s', 'si', 'y', 'yes'):
+                    try:
+                        os.remove(token_path)
+                        print_color("  Token rimosso: al prossimo upload verra' richiesto il login OAuth nel browser.", GREEN)
+                    except Exception as ex:
+                        print_color(f"  Errore rimozione token: {ex}", RED)
+                    wait_enter()
+            else:
+                print_color("  Nessun request.token trovato da eliminare.", YELLOW)
+                wait_enter()
+        elif ch == 'A':
+            if not yt_uploader_exe:
+                print_color("\n  ERRORE: youtubeuploader non trovato. Mettilo in tools/youtube/ o imposta [C].", RED)
+                wait_enter()
+                continue
+            if not secrets_path:
+                print_color("\n  ERRORE: client_secrets.json non trovato. Mettilo in tools/youtube/ o imposta [C].", RED)
+                wait_enter()
+                continue
+            if not pending:
+                print_color(f"\n  Nessun video da caricare (trovati {len(videos)}, gia' caricati {already_count}).", YELLOW)
+                wait_enter()
+                continue
+
+            print_color(f"\n  Coda upload ({len(pending)} video, {already_count} saltati da {YT_LOG_FILENAME}):", CYAN)
+            pv_limit = min(10, len(pending))
+            for idx in range(pv_limit):
+                pv_title = expand_yt_template(cfg['YtTitleTemplate'], pending[idx], idx + 1)
+                print(f"   {idx + 1:2d}. {pending[idx].name}  ->  \"{pv_title}\"")
+            if len(pending) > pv_limit:
+                print_color(f"   ... e altri {len(pending) - pv_limit} file.", GRAY)
+            if not os.path.isfile(token_path):
+                print_color("\n  Nota: primo login OAuth - youtubeuploader aprira' il browser (porta locale 8080).", YELLOW)
+            try:
+                confirm = input(f"\n  Confermi il caricamento su YouTube ({cfg['YtPrivacy']})? (s/N): ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                continue
+            if confirm not in ('s', 'si', 'y', 'yes'):
+                print_color("  Upload annullato.", GRAY)
+                wait_enter()
+                continue
+
+            ok_count = 0
+            err_count = 0
+            uploaded_urls = []
+            for idx, vf in enumerate(pending):
+                rel_path = get_relative_path_from_root(target['Dir'], str(vf))
+                v_title = expand_yt_template(cfg['YtTitleTemplate'], vf, idx + 1)
+                v_desc = expand_yt_template(cfg['YtDescription'], vf, idx + 1)
+
+                print()
+                write_centered_progress(idx + 1, len(pending), vf.name)
+                print_color(f"  Titolo : {v_title}", CYAN)
+
+                res = invoke_youtube_upload(
+                    yt_uploader_exe,
+                    str(vf),
+                    v_title,
+                    v_desc,
+                    cfg['YtPrivacy'],
+                    secrets_path,
+                    token_path,
+                    playlist_ids=cfg['YtPlaylistId'],
+                    rate_limit_kbps=int(cfg['YtRateLimitKbps']),
+                    notify=bool(cfg['YtNotify']),
+                )
+
+                ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                if res['Success']:
+                    ok_count += 1
+                    if res['Url']:
+                        uploaded_urls.append(f"{vf.name} -> {res['Url']}")
+                    url_suffix = f" ({res['Url']})" if res['Url'] else ''
+                    print_color(f"  OK: {vf.name}{url_suffix}", GREEN)
+                    append_yt_upload_log(target['Dir'], {
+                        'Timestamp': ts,
+                        'File': vf.name,
+                        'RelativePath': rel_path,
+                        'Title': v_title,
+                        'Privacy': cfg['YtPrivacy'],
+                        'Status': 'OK',
+                        'VideoId': res['VideoId'],
+                        'Url': res['Url'],
+                        'Note': '',
+                    })
+                else:
+                    err_count += 1
+                    print_color(f"  ERRORE: {vf.name} (exit code {res['ExitCode']})", RED)
+                    append_yt_upload_log(target['Dir'], {
+                        'Timestamp': ts,
+                        'File': vf.name,
+                        'RelativePath': rel_path,
+                        'Title': v_title,
+                        'Privacy': cfg['YtPrivacy'],
+                        'Status': 'ERRORE',
+                        'VideoId': '',
+                        'Url': '',
+                        'Note': f"exit code {res['ExitCode']}",
+                    })
+
+                if idx < len(pending) - 1 and int(cfg['YtDelaySec']) > 0:
+                    print_color(f"  Pausa {cfg['YtDelaySec']}s...", GRAY)
+                    time.sleep(int(cfg['YtDelaySec']))
+
+            print_color("\n  ============================================================", CYAN)
+            print_color(f"  Riepilogo upload: {ok_count} OK  |  {err_count} errori  |  Log: {os.path.join(target['Dir'], YT_LOG_FILENAME)}", YELLOW if err_count > 0 else GREEN)
+            for u in uploaded_urls:
+                print_color(f"   - {u}", GRAY)
+            wait_enter()
+        elif ch == '0':
+            save_config()
+            return
+
 def show_settings_menu():
     while True:
         clear_screen()
@@ -3938,6 +4444,23 @@ def show_main_menu():
             audio_detail = f"{a_spec['Label']} {cfg['OpusBitrate']} kb/s • {lay_lbl} • Cover {format_on_off(cfg['OpusCover'])}"
         write_box_badged_line('Audio', audio_badge, audio_col, audio_detail)
 
+        # Status badge 6: YouTube
+        yt_sec = resolve_yt_secrets(yt_uploader_exe)
+        if not yt_uploader_exe:
+            yt_badge = 'NO'
+            yt_col = GRAY
+            yt_detail = "youtubeuploader non trovato (opzionale: usa tools/youtube/)"
+        elif not yt_sec:
+            yt_badge = 'NO SECRETS'
+            yt_col = YELLOW
+            yt_detail = "client_secrets.json mancante (mettilo in tools/youtube/)"
+        else:
+            yt_badge = 'OK'
+            yt_col = GREEN
+            yt_v = f"v{yt_uploader_ver} " if yt_uploader_ver else ''
+            yt_detail = f"youtubeuploader {yt_v}({cfg['YtPrivacy']}, sorgente {cfg['YtSourceMode']})"
+        write_box_badged_line('YouTube', yt_badge, yt_col, yt_detail)
+
         write_box_sep()
         write_box_line("  CARTELLA E ANALISI", color=CYAN)
         write_box_line("   [1] Scegli cartella sorgente (trascina o premi Invio per sfogliare)")
@@ -3951,6 +4474,7 @@ def show_main_menu():
         write_box_line("   [11] Test qualita' su un VIDEO (confronto di piu' valori CQ/CRF)")
         write_box_line("   [12] Master colorato (applica LUT alta qualita', cartella colored)")
         write_box_line("   [13] Gestisci LUT 3D .cube (attiva/disattiva o scegli file)", color=YELLOW)
+        write_box_line("   [15] Carica VIDEO su YouTube (youtubeuploader, log + resume)")
 
         write_box_line("  FOTO (JPEG + SSIM)", color=CYAN)
         write_box_line("   [7] Comprimi FOTO JPEG (+ verifica SSIM e metadati + retry)")
@@ -3983,6 +4507,8 @@ def show_main_menu():
             select_lut()
         elif c == '14':
             show_bulk_rename()
+        elif c == '15':
+            show_youtube_upload()
         elif c == '6':
             show_settings_menu()
         elif c == '7':

@@ -33,6 +33,7 @@ Documento riferito a `squeeze.ps1` e `squeeze.py` (video DJI/Sony, foto JPEG e c
 | Tipo di file | Cosa succede | Come si controlla la qualità |
 |---|---|---|
 | **Video** (`.mp4`, `.mov`) | Ricodificati in HEVC (H.265) con la GPU NVIDIA (NVENC), GPU Intel (Quick Sync) o con la CPU (x265). Risoluzione e fps restano uguali. | **VMAF** (0-100) confrontando output e originale |
+| **Upload YouTube** (`[15]`) | Carica in blocco i video compressi (`out`) o sorgenti su YouTube tramite `youtubeuploader` con template titolo/descrizione, privacy, playlist e resume. | Log CSV `youtube_uploads.csv` con Video ID e URL |
 | **Foto** (`.jpg`, `.jpeg`) | Ricodificate come JPEG a qualità inferiore, stessa risoluzione e stesso sottocampionamento del colore. | **SSIM** (0-1) + confronto dei metadati |
 | **Audio** (`.flac`, `.wav`, `.mp3`, `.aiff`, `.m4a`, `.aac`, `.ogg`, `.wma`, `.ape`, `.alac`, `.opus`) | Convertiti con focus principale su **Opus** (VBR, riscrittura nativa pagina Ogg `OpusTags` con artisti multipli separati) oppure **M4A** (AAC), **AAC** (`.aac`) o **MP3** (`libmp3lame`). Supporta sia struttura **mirror** sia aggregazione automatica **Artista/Album** (*musNav*: compilation in `Various Artists/`, multi-disco in `Disc N/`, copertina `cover.jpeg`). | Nessuna misura: Opus/AAC/MP3 al bitrate scelto |
 
@@ -67,6 +68,7 @@ Il risparmio dipende molto dal contenuto: scene scure, rumorose o molto dettagli
 | **GPU Intel con Quick Sync** + driver | video su GPU Intel | Opzionale (ma consigliata). Su Windows usa D3D11, su Linux `/dev/dri/renderD128` |
 | **ImageMagick 7** (comando `magick`) | foto | Deve avere la metrica `SSIM` |
 | **exiftool** | opzionale | Rende molto più preciso il confronto dei metadati delle foto |
+| **youtubeuploader** (`porjo/youtubeuploader`) | opzionale (voce `[15]`) | Singolo binario Go (Windows `.exe` / Linux `amd64`/`arm64`) per caricare video su YouTube via OAuth2. Se assente, le altre funzioni di Squeeze restano attive |
 
 Puoi usare solo la parte video, solo la parte foto o solo la parte audio: le funzioni che mancano di dipendenze si disattivano da sole.
 
@@ -88,6 +90,8 @@ Metti `squeeze.ps1` in una cartella, sbloccalo con `Unblock-File` se necessario,
 powershell -ExecutionPolicy Bypass -File "squeeze.ps1"
 ```
 
+*(Opzionale, per `[15]` Upload YouTube)*: scarica `youtubeuploader_*_Windows_amd64.zip` dalle [Releases di porjo/youtubeuploader](https://github.com/porjo/youtubeuploader/releases) e metti `youtubeuploader.exe` (insieme al tuo `client_secrets.json`) nella sottocartella portatile `youtube\` dentro `tools\` (già esclusa da `.gitignore`).
+
 > Se modifichi lo script PS1 a mano, salvalo come **UTF-8 con BOM** per preservare gli accenti su PowerShell 5.1.
 
 ### 2.3 Installazione (Linux - Fedora 44)
@@ -106,6 +110,8 @@ Avvia semplicemente la versione Python, che non ha dipendenze PIP esterne (usa s
 chmod +x squeeze.py
 ./squeeze.py
 ```
+
+*(Opzionale, per `[15]` Upload YouTube su Fedora)*: scarica `youtubeuploader_*_Linux_amd64.tar.gz` (o `arm64`) dalle [Releases di porjo/youtubeuploader](https://github.com/porjo/youtubeuploader/releases), estrai il binario `youtubeuploader` in `youtube/` dentro `tools/` (oppure in `/usr/local/bin/youtubeuploader`) e rendilo eseguibile (`chmod +x youtube/youtubeuploader`). Lo script lo rileva automaticamente.
 
 ---
 
@@ -138,6 +144,7 @@ Workflow consigliato, la prima volta che usi lo strumento su una nuova fotocamer
 │ LUT        : [OFF]            Nessuna LUT attiva (usa [13] per DJI D-Log M)  │
 │ Foto       : [OK]             ImageMagick (Q90, SSIM 0.990, exiftool)        │
 │ Audio      : [OPUS]           Opus 160 kb/s • mirror • Cover SI              │
+│ YouTube    : [OK]             youtubeuploader v1.25.5 (private, sorgente auto│
 ├──────────────────────────────────────────────────────────────────────────────┤
 │   CARTELLA E ANALISI                                                         │
 │    [1] Scegli cartella sorgente (trascina o premi Invio per sfogliare)       │
@@ -150,6 +157,7 @@ Workflow consigliato, la prima volta che usi lo strumento su una nuova fotocamer
 │    [11] Test qualità su un VIDEO (confronto di più valori CQ/CRF)            │
 │    [12] Master colorato (applica LUT alta qualità, cartella colored)         │
 │    [13] Gestisci LUT 3D .cube (attiva/disattiva o scegli file)               │
+│    [15] Carica VIDEO su YouTube (youtubeuploader, log + resume)              │
 │   FOTO (JPEG + SSIM)                                                         │
 │    [7] Comprimi FOTO JPEG (+ verifica SSIM e metadati + retry)               │
 │    [8] Solo verifica FOTO (output già presenti)                              │
@@ -172,6 +180,7 @@ Workflow consigliato, la prima volta che usi lo strumento su una nuova fotocamer
 | **11** | Test qualità su uno spezzone/clip video con più valori CQ/CRF. | Confronta dimensioni, percentuale di risparmio, bitrate e VMAF senza scrivere in `out`. Se è attiva una LUT 3D, la applica sia all'output sia al riferimento VMAF. |
 | **12** | **Master colorato** (applica LUT 3D ad alta qualità). | Esporta i clip colorati in `<sorgente>\colored` (`MasterQsvQuality` / `MasterNvencCq` / `MasterX265Crf`, default `16`/`16`/`14`), senza scartare i file più grandi dell'originale. Prima dell'avvio puoi premere `[v]` per attivare/disattivare la verifica VMAF. |
 | **13** | Gestione **LUT 3D** (`.cube` / `.3dl`). | Scansiona la cartella `luts\` accanto allo script e la cartella sorgente, permette di scegliere un `.cube` (es. DJI D-Log M → Rec.709) e di attivare/disattivare la LUT globalmente. |
+| **15** | **Carica VIDEO su YouTube** (batch + resume). | Sottomenu dedicato basato su `porjo/youtubeuploader`. Carica i video da `OutDir` o `SourceDir`, espande template titolo/descrizione, imposta privacy/playlist/banda, salva `youtube_uploads.csv` con Video ID e URL e salta automaticamente i file già caricati. |
 | **6** | Menu impostazioni. | Vedi [sezione 5](#5-impostazioni-e-file-di-configurazione). |
 | **7** | Comprime le foto JPEG, poi SSIM + metadati + retry. | Salta le foto già compresse almeno quanto il target. |
 | **8** | Verifica SSIM e metadati di output foto già esistenti. | |
@@ -289,7 +298,18 @@ Viene creato accanto allo script e riscritto a ogni modifica. Puoi editarlo a ma
   "OpusCoverExts": [".jpg", ".jpeg", ".png"],
   "RenameHead": "",
   "RenameTail": "",
-  "RenameDayCutoffHour": 0
+  "RenameDayCutoffHour": 0,
+  "YtUploaderPath": "",
+  "YtSecretsPath": "",
+  "YtTokenPath": "",
+  "YtPrivacy": "private",
+  "YtTitleTemplate": "{nome}",
+  "YtDescription": "{nome}",
+  "YtPlaylistId": "",
+  "YtRateLimitKbps": 0,
+  "YtDelaySec": 5,
+  "YtNotify": false,
+  "YtSourceMode": "auto"
 }
 ```
 
@@ -459,6 +479,42 @@ La voce **`[14]`** permette di aggiungere un prefisso (**Head**) e/o un suffisso
   - Se un file inizia già con lo stesso prefisso (o termina con lo stesso suffisso), viene marcato `GIA RINOMINATO` e saltato;
   - Prima di applicare mostra sempre l'anteprima *dry-run* con il riepilogo per giorno e il controllo collisioni;
   - Ogni lotto salvato scrive un record in `<sorgente>/.squeeze_rename_undo.json`, ripristinabile in qualsiasi momento da `[14]` → **`[U]` Annulla ultima rinomina**.
+
+### 7.5 Upload su YouTube (`[15]`)
+
+La voce **`[15]`** integra il caricamento batch su YouTube usando **`porjo/youtubeuploader`** (singolo binario Go multipiattaforma per Windows e Linux/Fedora, senza dipendenze Python o runtime aggiuntivi).
+
+#### Cartella portatile `tools/youtube/` e sicurezza Git
+Per rendere la cartella `tools` facilmente trasportabile tra PC Windows e Fedora senza committare segreti su GitHub:
+- Metti il binario (`youtubeuploader.exe` su Windows, `youtubeuploader` con `chmod +x` su Fedora) e il file `client_secrets.json` dentro **`<cartella script>/youtube/`**.
+- Il file `.gitignore` del repository esclude automaticamente `youtube/`, `client_secrets.json`, `request.token`, `youtubeuploader`, `youtubeuploader.exe`, `squeeze.config.json` e `youtube_uploads.csv`.
+- Ordine di ricerca automatica (comunque sovrascrivibile da `[C]` nel sottomenu `[15]`):
+  - **Binario:** `YtUploaderPath` → `tools/youtube/` → `tools/` → `PATH` → fallback locale (`C:\Users\thoma\Videos\uploader\youtubeuploader.exe` su Windows, `/usr/local/bin/youtubeuploader` o `~/.local/bin/youtubeuploader` su Linux).
+  - **Secrets:** `YtSecretsPath` → `tools/youtube/client_secrets.json` → `tools/client_secrets.json` → cartella del binario → `~/.config/youtubeuploader/client_secrets.json`.
+  - **Token:** `YtTokenPath` → `request.token` nella stessa cartella di `client_secrets.json` (o `tools/youtube/request.token`).
+
+#### Setup iniziale Google Cloud Console (OAuth2)
+Se le vecchie credenziali sono scadute o parti da zero:
+1. Apri la [Google Cloud Console](https://console.cloud.google.com/) e crea un nuovo progetto (es. `squeeze-youtube-uploader`).
+2. Vai in **APIs & Services → Enable APIs and Services**, cerca **YouTube Data API v3** e attivala.
+3. Configura **OAuth Consent Screen** (`Google Auth Platform → Audience`): aggiungi il tuo account Google/YouTube tra i **Test users**.
+4. Vai in **Credentials → Create Credentials → OAuth client ID**, scegli **Web application** e aggiungi tra gli *Authorized redirect URIs*:
+   `http://localhost:8080/oauth2callback`
+5. Scarica il JSON del client OAuth e salvalo come `tools/youtube/client_secrets.json`.
+6. Al primo upload lanciato da `[15]`, `youtubeuploader` aprirà il browser su `localhost:8080/oauth2callback`, ti farà autorizzare il canale e salverà il token in `request.token`.
+
+> **Aggiornamenti YouTube Data API v3 (2026):**
+> - **Quota dedicata (giugno 2026):** `videos.insert` dispone di un bucket separato da **100 upload al giorno** (1 unità per upload), non più limitato a ~6 video/giorno sul pool generico da 10.000 unità.
+> - **Visibilità pubblica/non in elenco (novembre 2026):** Google ha rimosso il blocco che forzava a `private` i video caricati da progetti API non verificati. Ora puoi caricare anche `unlisted` o `public` da progetti personali senza audit di conformità.
+> - **Scadenza token in stato Testing:** se il progetto Google Cloud rimane in stato *Testing*, il refresh token può scadere dopo 7 giorni (`invalid_grant`). Nel sottomenu `[15]` basta premere **`[X]`** per eliminare `request.token` e rifare il login al volo.
+
+#### Funzionalità di `[15]`
+- **Sorgente configurabile (`[S]`):** `auto` (usa `OutDir` se contiene video compressi, altrimenti `SourceDir`), `out` (solo `OutDir`) o `source` (solo `SourceDir`, escludendo automaticamente `out`, `colored`, `opus`, ecc.).
+- **Template titolo (`[T]`) e descrizione (`[D]`):** supportano `{nome}` (nome file senza estensione), `{file}` (nome completo) e tutti i segnaposto data/contatore di `[14]` (`{data}`, `{YYYY-MM-DD}`, `{nn}`, ecc. — es. `Bivacco {{data}} - {nome}`).
+- **Opzioni API:** privacy (`private`/`unlisted`/`public`), uno o più ID playlist separati da virgola (`[L]`), limite banda in Kbps (`[B]`), pausa tra upload in secondi (`[W]`), notifica iscritti (`[N]`, disattivata di default in batch).
+- **Log e ripresa automatica (`youtube_uploads.csv`):** al termine di ogni file caricato, Squeeze estrae Video ID e URL (`https://youtu.be/<id>`) tramite `-metaJSONout` e li salva nella cartella sorgente del lotto (`youtube_uploads.csv`). Rilanciando `[15]`, i file con esito `OK` vengono saltati automaticamente (puoi forzare il re-upload con `[F]`).
+
+> **Nota sull'alternativa futura:** la chiamata a `youtubeuploader` è isolata in un'unica funzione wrapper (`Invoke-YouTubeUpload` / `invoke_youtube_upload`). Se in futuro volessi migrare a un altro tool CLI moderno come **`eat-pray-ai/yutu`**, basterebbe aggiornare quella sola funzione lasciando intatti TUI, template, configurazione e log CSV.
 
 ---
 
@@ -721,6 +777,9 @@ ffmpeg -hide_banner -loglevel error -nostdin -stats -y -i INPUT.FLAC `
 | Audio: `libopus / libmp3lame NON disponibile` | Build ffmpeg senza l'encoder richiesto | Installa una build *full* (gyan.dev o `Gyan.FFmpeg`) |
 | Audio: gli artisti restano uniti | Il tag non usa `;` né più commenti `ARTIST` | La divisione avviene solo su `;` (in Opus): sistema i tag alla fonte |
 | Audio: copertina assente nella cartella di output | Nessun file affiancato né picture incorporata | Aggiungi `cover.jpg` nella cartella sorgente, oppure attiva `L` |
+| YouTube: `youtubeuploader` / `client_secrets.json` mancante | File assenti da `tools/youtube/` e `PATH` | Scarica il binario da `porjo/youtubeuploader`, genera `client_secrets.json` da Google Cloud e mettili in `tools/youtube/` (o usa `[C]` in `[15]`) |
+| YouTube: errore `invalid_grant` / `Bad Request` OAuth | `request.token` scaduto (progetto Google Cloud in stato Testing) | Apri `[15]` → premi `[X]` per eliminare `request.token` e rifai il login nel browser |
+| YouTube: errore `quotaExceeded` (403) | Raggiunto il limite giornaliero API (100 upload/giorno) | Attendi il reset della quota giornaliera; i file già caricati restano salvati in `youtube_uploads.csv` |
 
 ---
 

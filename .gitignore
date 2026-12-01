@@ -1,0 +1,11 @@
+squeeze.config.json
+dji-compress.config.json
+__pycache__/
+*.pyc
+luts/
+youtube/
+client_secrets.json
+request.token
+youtubeuploader
+youtubeuploader.exe
+youtube_uploads.csv
