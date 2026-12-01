@@ -55,6 +55,7 @@ $script:Cfg = [ordered]@{
     VmafThreshold       = 96            # sotto questo punteggio il file e' "da rifare"
     VmafSubsample       = 5             # 1 = tutti i frame (lento), 5 = un frame ogni 5
     VmafAuto4k          = $true         # usa vmaf_4k_v0.6.1 automaticamente sui video >= 4K (3840px)
+    VmafFastSample      = $true         # verifica VMAF su 3 finestre da 10s sui video > 45s (molto piu' veloce)
     AutoRetry           = $true         # ricodifica automatica se sotto soglia
     MaxRetries          = 2
     Overwrite           = $false        # sovrascrive output gia' esistenti
@@ -115,6 +116,7 @@ function Import-Config {
     $script:Cfg.DeleteOriginals = [bool]$script:Cfg.DeleteOriginals
     $script:Cfg.Force10Bit = [bool]$script:Cfg.Force10Bit
     $script:Cfg.VmafAuto4k = [bool]$script:Cfg.VmafAuto4k
+    $script:Cfg.VmafFastSample = [bool]$script:Cfg.VmafFastSample
     $script:Cfg.LutEnabled = [bool]$script:Cfg.LutEnabled
     $script:Cfg.MasterVerify = [bool]$script:Cfg.MasterVerify
     if ($script:Cfg.LutInterp -notin @('tetrahedral', 'trilinear', 'pyramid', 'prism', 'nearest')) {
@@ -761,10 +763,11 @@ function Invoke-Encode {
 # ----------------------------------------------------------------------------
 #  VMAF  (primo input = compresso, secondo = originale)
 # ----------------------------------------------------------------------------
-function Measure-Vmaf([string]$Dist, [string]$Ref, [int]$Sub, [double]$Duration = 0, [string]$LutPath = '', $Info = $null) {
+function Measure-VmafSegment([string]$Dist, [string]$Ref, [int]$Sub, [double]$Duration = 0, [string]$LutPath = '', $Info = $null, [double]$StartSec = 0) {
     $threads = [Environment]::ProcessorCount
     $hasLut = -not [string]::IsNullOrWhiteSpace($LutPath)
-    $durArg = if ($Duration -gt 0) { @('-t', "$Duration") } else { @() }
+    $seekArg = if ($StartSec -gt 0) { @('-ss', ([double]$StartSec).ToString('0.##', $script:Inv)) } else { @() }
+    $durArg = if ($Duration -gt 0) { @('-t', ([double]$Duration).ToString('0.##', $script:Inv)) } else { @() }
     $maxDim = if ($Info) { [math]::Max([int]$Info.Width, [int]$Info.Height) } else { 0 }
     $use4k = [bool]$script:Cfg.VmafAuto4k -and ($maxDim -ge 3840)
     $modelSpecs = if ($use4k) { @("model='version=vmaf_4k_v0.6.1':", '') } else { @('') }
@@ -781,10 +784,13 @@ function Measure-Vmaf([string]$Dist, [string]$Ref, [int]$Sub, [double]$Duration 
                 if ($Sub -gt 1) {
                     # Sottocampiona prima di lut3d su entrambi i flussi: evita di calcolare la LUT sui frame saltati (2.5-4x piu' veloce)
                     $filter = "[0:v:0]framestep=${Sub},setpts=PTS-STARTPTS[dist];[1:v:0]framestep=${Sub},${refLut},setpts=PTS-STARTPTS[ref];[dist][ref]libvmaf=${modelSpec}n_threads=${threads}:n_subsample=1"
+                } elseif ($StartSec -gt 0) {
+                    $filter = "[0:v:0]setpts=PTS-STARTPTS[dist];[1:v:0]${refLut},setpts=PTS-STARTPTS[ref];[dist][ref]libvmaf=${modelSpec}n_threads=${threads}:n_subsample=1"
                 } else {
                     $filter = "[1:v:0]${refLut}[ref];[0:v:0][ref]libvmaf=${modelSpec}n_threads=${threads}:n_subsample=1"
                 }
-                $ffArgs = @('-hide_banner', '-nostats') + $durArg + @('-noautorotate', '-i', $Dist) + $durArg + @('-noautorotate', '-i', $Ref) +
+                $ffArgs = @('-hide_banner', '-nostats', '-noautorotate') + $seekArg + $durArg + @('-i', $Dist) +
+                          @('-noautorotate') + $seekArg + $durArg + @('-i', $Ref) +
                           @('-lavfi', $filter, '-an', '-sn', '-dn', '-f', 'null', '-')
                 $lines = & ffmpeg @ffArgs 2>&1 | ForEach-Object { "$_" }
                 $m = $lines | Select-String 'VMAF score:\s*([\d\.,]+)'
@@ -801,11 +807,16 @@ function Measure-Vmaf([string]$Dist, [string]$Ref, [int]$Sub, [double]$Duration 
     $hwaccels += 'none'
 
     foreach ($modelSpec in $modelSpecs) {
-        $filter = "[0:v:0][1:v:0]libvmaf=${modelSpec}n_threads=${threads}:n_subsample=${Sub}"
+        $filter = if ($StartSec -gt 0) {
+            "[0:v:0]setpts=PTS-STARTPTS[dist];[1:v:0]setpts=PTS-STARTPTS[ref];[dist][ref]libvmaf=${modelSpec}n_threads=${threads}:n_subsample=${Sub}"
+        } else {
+            "[0:v:0][1:v:0]libvmaf=${modelSpec}n_threads=${threads}:n_subsample=${Sub}"
+        }
         foreach ($hw in $hwaccels) {
             $pre = if ($hw -eq 'cuda') { @('-hwaccel', 'cuda') } else { @() }
-            $ffArgs = @('-hide_banner', '-nostats') + $pre + @('-noautorotate', '-i', $Dist) + $pre + @('-noautorotate', '-i', $Ref) +
-                      $durArg + @('-lavfi', $filter, '-an', '-sn', '-dn', '-f', 'null', '-')
+            $ffArgs = @('-hide_banner', '-nostats') + $pre + @('-noautorotate') + $seekArg + $durArg + @('-i', $Dist) +
+                      $pre + @('-noautorotate') + $seekArg + $durArg + @('-i', $Ref) +
+                      @('-lavfi', $filter, '-an', '-sn', '-dn', '-f', 'null', '-')
             $lines = & ffmpeg @ffArgs 2>&1 | ForEach-Object { "$_" }
             $m = $lines | Select-String 'VMAF score:\s*([\d\.,]+)'
             if ($m) {
@@ -814,6 +825,25 @@ function Measure-Vmaf([string]$Dist, [string]$Ref, [int]$Sub, [double]$Duration 
         }
     }
     return $null
+}
+
+function Measure-Vmaf([string]$Dist, [string]$Ref, [int]$Sub, [double]$Duration = 0, [string]$LutPath = '', $Info = $null) {
+    $dur = if ($Info -and $Info.Duration) { [double]$Info.Duration } else { 0.0 }
+    if ([bool]$script:Cfg.VmafFastSample -and $Duration -le 0 -and $dur -gt 45.0) {
+        $winDur = 10.0
+        $s1 = [math]::Round([math]::Max(2.0, $dur * 0.15), 2)
+        $s2 = [math]::Round([math]::Max($s1 + 11.0, ($dur * 0.50) - 5.0), 2)
+        $s3 = [math]::Round([math]::Min($dur - 11.0, [math]::Max($s2 + 11.0, ($dur * 0.85) - 5.0)), 2)
+        $scores = New-Object System.Collections.Generic.List[double]
+        foreach ($ss in @($s1, $s2, $s3)) {
+            $v = Measure-VmafSegment -Dist $Dist -Ref $Ref -Sub $Sub -Duration $winDur -LutPath $LutPath -Info $Info -StartSec $ss
+            if ($null -ne $v) { $scores.Add($v) }
+        }
+        if ($scores.Count -ge 2) {
+            return (($scores | Measure-Object -Average).Average)
+        }
+    }
+    return (Measure-VmafSegment -Dist $Dist -Ref $Ref -Sub $Sub -Duration $Duration -LutPath $LutPath -Info $Info -StartSec 0)
 }
 
 # ----------------------------------------------------------------------------
@@ -1065,14 +1095,18 @@ function Invoke-VideoJob {
     # --- verifica + eventuali retry ---
     $doVerify = ($Mode -in @('full', 'verify')) -or ($Mode -eq 'master' -and $script:HasVmaf -and [bool]$script:Cfg.MasterVerify)
     if ($doVerify) {
-        Write-Host '   verifica VMAF ...' -ForegroundColor DarkGray
+        $vTag = if ([bool]$script:Cfg.VmafFastSample -and $info.Duration -gt 45.0) { ' (3x10s)' } else { '' }
+        Write-Host ("   verifica VMAF{0} ..." -f $vTag) -ForegroundColor DarkGray
         $v = Measure-Vmaf -Dist $dst -Ref $File.FullName -Sub $script:Cfg.VmafSubsample -LutPath $lutPath -Info $info
         $tries = 0
         while ($encodedNow -and $script:Cfg.AutoRetry -and $null -ne $v -and
                $v -lt $script:Cfg.VmafThreshold -and $tries -lt $script:Cfg.MaxRetries) {
-            $newQ = $q - $qStep
-            if ($newQ -lt $qMin) { break }
-            Write-Host ("   VMAF {0:N2} < {1}: riprovo con q={2}" -f $v, $script:Cfg.VmafThreshold, $newQ) -ForegroundColor Yellow
+            $gap = [double]$script:Cfg.VmafThreshold - $v
+            $stepMult = if ($gap -ge 3.0) { 2 } else { 1 }
+            $newQ = [math]::Max($qMin, $q - ($qStep * $stepMult))
+            if ($newQ -ge $q) { break }
+            $jumpNote = if ($stepMult -gt 1) { ' (salto adattivo)' } else { '' }
+            Write-Host ("   VMAF {0:N2} < {1}: riprovo con q={2}{3}" -f $v, $script:Cfg.VmafThreshold, $newQ, $jumpNote) -ForegroundColor Yellow
             $q = $newQ
             if (-not (Invoke-Encode -Src $File.FullName -Dst $dst -Info $info -Enc $Enc -Q $q -LutPath $lutPath)) { break }
             $row.Quality = $q
@@ -2364,7 +2398,10 @@ function Start-Batch([string]$Mode, [string]$Kind = 'video') {
                     Write-BoxLine -Text "  Verifica VMAF     : NO (disattivata per Master [12])" -Color Yellow
                 }
             } elseif ($Mode -in @('full', 'verify')) {
-                $v4kNote = if ([bool]$script:Cfg.VmafAuto4k) { ' (auto 4K)' } else { '' }
+                $vTags = New-Object System.Collections.Generic.List[string]
+                if ([bool]$script:Cfg.VmafAuto4k) { $vTags.Add('auto 4K') }
+                if ([bool]$script:Cfg.VmafFastSample) { $vTags.Add('3x10s') }
+                $v4kNote = if ($vTags.Count -gt 0) { " ($($vTags -join ', '))" } else { '' }
                 Write-BoxLine -Text ("  Soglia VMAF       : {0}{1}" -f $script:Cfg.VmafThreshold, $v4kNote) -Color Gray
             }
         }
@@ -3762,6 +3799,7 @@ function Show-SettingsMenu {
         Write-BoxLine -Text ("   [W] Verifica VMAF Master  : {0}  (verifica qualita' nella voce [12])" -f (Format-OnOff $script:Cfg.MasterVerify)) -Color White
         Write-BoxLine -Text ("   [X] Output 10-bit (8->10) : {0}  (riduce banding su notturni/8-bit)" -f (Format-OnOff $script:Cfg.Force10Bit)) -Color White
         Write-BoxLine -Text ("   [Y] Modello VMAF 4K auto  : {0}  (usa vmaf_4k_v0.6.1 su video >= 4K)" -f (Format-OnOff $script:Cfg.VmafAuto4k)) -Color White
+        Write-BoxLine -Text ("   [Z] VMAF rapido a finestre: {0}  (3x10s su clip > 45s)" -f (Format-OnOff $script:Cfg.VmafFastSample)) -Color White
 
         Write-BoxLine -Text "  FOTO (JPEG)" -Color DarkCyan
         Write-BoxLine -Text ("   [G] Qualita' foto (JPEG)  : {0}  (90 archivio; piu' basso = piu' piccolo)" -f $script:Cfg.PhotoQuality) -Color White
@@ -3826,6 +3864,7 @@ function Show-SettingsMenu {
             'W' { $script:Cfg.MasterVerify = -not [bool]$script:Cfg.MasterVerify }
             'X' { $script:Cfg.Force10Bit = -not [bool]$script:Cfg.Force10Bit }
             'Y' { $script:Cfg.VmafAuto4k = -not [bool]$script:Cfg.VmafAuto4k }
+            'Z' { $script:Cfg.VmafFastSample = -not [bool]$script:Cfg.VmafFastSample }
             'A' { $script:Cfg.Recurse = -not $script:Cfg.Recurse }
             'B' { $script:Cfg.Overwrite = -not $script:Cfg.Overwrite }
             'M' { $script:Cfg.PreserveDates = -not $script:Cfg.PreserveDates }

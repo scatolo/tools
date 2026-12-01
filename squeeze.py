@@ -81,6 +81,7 @@ cfg = {
     'VmafThreshold': 96,
     'VmafSubsample': 5,
     'VmafAuto4k': True,
+    'VmafFastSample': True,
     'AutoRetry': True,
     'MaxRetries': 2,
     'Overwrite': False,
@@ -146,6 +147,7 @@ def import_config():
             cfg['AudioLayout'] = 'mirror'
         cfg['Force10Bit'] = bool(cfg.get('Force10Bit', True))
         cfg['VmafAuto4k'] = bool(cfg.get('VmafAuto4k', True))
+        cfg['VmafFastSample'] = bool(cfg.get('VmafFastSample', True))
         cfg['LutEnabled'] = bool(cfg.get('LutEnabled', False))
         cfg['MasterVerify'] = bool(cfg.get('MasterVerify', True))
         if cfg.get('LutInterp') not in ('tetrahedral', 'trilinear', 'pyramid', 'prism', 'nearest'):
@@ -752,10 +754,11 @@ def invoke_encode(src, dst, info, enc, q, duration=0, lut_path=''):
 # ----------------------------------------------------------------------------
 #  VMAF
 # ----------------------------------------------------------------------------
-def measure_vmaf(dist, ref, sub, duration=0, lut_path='', info=None):
+def measure_vmaf_segment(dist, ref, sub, duration=0, lut_path='', info=None, start_sec=0.0):
     threads = os.cpu_count() or 4
     has_lut = bool(str(lut_path or '').strip())
-    dur_arg = ['-t', str(duration)] if duration > 0 else []
+    seek_arg = ['-ss', f"{float(start_sec):.2f}".rstrip('0').rstrip('.')] if start_sec > 0 else []
+    dur_arg = ['-t', f"{float(duration):g}"] if duration > 0 else []
     max_dim = max(int((info or {}).get('Width') or 0), int((info or {}).get('Height') or 0))
     use_4k = bool(cfg.get('VmafAuto4k', True)) and max_dim >= 3840
     model_specs = ["model='version=vmaf_4k_v0.6.1':", ''] if use_4k else ['']
@@ -772,9 +775,12 @@ def measure_vmaf(dist, ref, sub, duration=0, lut_path='', info=None):
                 if sub > 1:
                     # Sottocampiona prima di lut3d su entrambi i flussi: evita di calcolare la LUT sui frame saltati (2.5-4x piu' veloce)
                     filter_str = f"[0:v:0]framestep={sub},setpts=PTS-STARTPTS[dist];[1:v:0]framestep={sub},{ref_lut},setpts=PTS-STARTPTS[ref];[dist][ref]libvmaf={model_spec}n_threads={threads}:n_subsample=1"
+                elif start_sec > 0:
+                    filter_str = f"[0:v:0]setpts=PTS-STARTPTS[dist];[1:v:0]{ref_lut},setpts=PTS-STARTPTS[ref];[dist][ref]libvmaf={model_spec}n_threads={threads}:n_subsample=1"
                 else:
                     filter_str = f"[1:v:0]{ref_lut}[ref];[0:v:0][ref]libvmaf={model_spec}n_threads={threads}:n_subsample=1"
-                ff_args = ['ffmpeg', '-hide_banner', '-nostats'] + dur_arg + ['-noautorotate', '-i', dist] + dur_arg + ['-noautorotate', '-i', ref] + \
+                ff_args = ['ffmpeg', '-hide_banner', '-nostats', '-noautorotate'] + seek_arg + dur_arg + ['-i', dist] + \
+                          ['-noautorotate'] + seek_arg + dur_arg + ['-i', ref] + \
                           ['-lavfi', filter_str, '-an', '-sn', '-dn', '-f', 'null', '-']
                 try:
                     res = subprocess.run(ff_args, capture_output=True, text=True)
@@ -791,11 +797,15 @@ def measure_vmaf(dist, ref, sub, duration=0, lut_path='', info=None):
     hwaccels.append('none')
 
     for model_spec in model_specs:
-        filter_str = f"[0:v:0][1:v:0]libvmaf={model_spec}n_threads={threads}:n_subsample={sub}"
+        if start_sec > 0:
+            filter_str = f"[0:v:0]setpts=PTS-STARTPTS[dist];[1:v:0]setpts=PTS-STARTPTS[ref];[dist][ref]libvmaf={model_spec}n_threads={threads}:n_subsample={sub}"
+        else:
+            filter_str = f"[0:v:0][1:v:0]libvmaf={model_spec}n_threads={threads}:n_subsample={sub}"
         for hw in hwaccels:
             pre = ['-hwaccel', 'cuda'] if hw == 'cuda' else []
-            ff_args = ['ffmpeg', '-hide_banner', '-nostats'] + pre + ['-noautorotate', '-i', dist] + pre + ['-noautorotate', '-i', ref] + \
-                      dur_arg + ['-lavfi', filter_str, '-an', '-sn', '-dn', '-f', 'null', '-']
+            ff_args = ['ffmpeg', '-hide_banner', '-nostats'] + pre + ['-noautorotate'] + seek_arg + dur_arg + ['-i', dist] + \
+                      pre + ['-noautorotate'] + seek_arg + dur_arg + ['-i', ref] + \
+                      ['-lavfi', filter_str, '-an', '-sn', '-dn', '-f', 'null', '-']
             try:
                 res = subprocess.run(ff_args, capture_output=True, text=True)
                 m = re.search(r'VMAF score:\s*([\d\.,]+)', res.stdout + "\n" + res.stderr)
@@ -804,6 +814,22 @@ def measure_vmaf(dist, ref, sub, duration=0, lut_path='', info=None):
             except Exception:
                 pass
     return None
+
+def measure_vmaf(dist, ref, sub, duration=0, lut_path='', info=None):
+    dur = float((info or {}).get('Duration') or 0.0)
+    if bool(cfg.get('VmafFastSample', True)) and duration <= 0 and dur > 45.0:
+        win_dur = 10.0
+        s1 = round(max(2.0, dur * 0.15), 2)
+        s2 = round(max(s1 + 11.0, (dur * 0.50) - 5.0), 2)
+        s3 = round(min(dur - 11.0, max(s2 + 11.0, (dur * 0.85) - 5.0)), 2)
+        scores = []
+        for ss in (s1, s2, s3):
+            v = measure_vmaf_segment(dist, ref, sub, duration=win_dur, lut_path=lut_path, info=info, start_sec=ss)
+            if v is not None:
+                scores.append(v)
+        if len(scores) >= 2:
+            return sum(scores) / len(scores)
+    return measure_vmaf_segment(dist, ref, sub, duration=duration, lut_path=lut_path, info=info, start_sec=0.0)
 
 # ----------------------------------------------------------------------------
 #  LOG INCREMENTALE E RIPRESA DA LOG PRECEDENTI
@@ -1077,14 +1103,18 @@ def invoke_video_job(file_path, mode, enc, src_root, out_root, log_cache=None):
 
     do_verify = (mode in ['full', 'verify']) or (mode == 'master' and has_vmaf and bool(cfg.get('MasterVerify', True)))
     if do_verify:
-        print_color('   verifica VMAF ...', GRAY)
+        v_tag = ' (3x10s)' if (bool(cfg.get('VmafFastSample', True)) and float(info.get('Duration') or 0) > 45.0) else ''
+        print_color(f"   verifica VMAF{v_tag} ...", GRAY)
         v = measure_vmaf(dst, src_str, cfg['VmafSubsample'], lut_path=lut_path, info=info)
         tries = 0
         while encoded_now and cfg['AutoRetry'] and v is not None and v < cfg['VmafThreshold'] and tries < cfg['MaxRetries']:
-            new_q = q - q_step
-            if new_q < q_min:
+            gap = float(cfg['VmafThreshold']) - v
+            step_mult = 2 if gap >= 3.0 else 1
+            new_q = max(q_min, q - (q_step * step_mult))
+            if new_q >= q:
                 break
-            print_color(f"   VMAF {v:.2f} < {cfg['VmafThreshold']}: riprovo con q={new_q}", YELLOW)
+            jump_note = ' (salto adattivo)' if step_mult > 1 else ''
+            print_color(f"   VMAF {v:.2f} < {cfg['VmafThreshold']}: riprovo con q={new_q}{jump_note}", YELLOW)
             q = new_q
             if not invoke_encode(src_str, dst, info, enc, q, lut_path=lut_path):
                 break
@@ -2318,7 +2348,12 @@ def start_batch(mode, kind='video'):
                 else:
                     write_box_line("  Verifica VMAF     : NO (disattivata per Master [12])", color=YELLOW)
             elif mode in ('full', 'verify'):
-                v4k_note = ' (auto 4K)' if bool(cfg.get('VmafAuto4k', True)) else ''
+                v_tags = []
+                if bool(cfg.get('VmafAuto4k', True)):
+                    v_tags.append('auto 4K')
+                if bool(cfg.get('VmafFastSample', True)):
+                    v_tags.append('3x10s')
+                v4k_note = f" ({', '.join(v_tags)})" if v_tags else ''
                 write_box_line(f"  Soglia VMAF       : {cfg['VmafThreshold']}{v4k_note}", color=GRAY)
 
         del_col = YELLOW if cfg['DeleteOriginals'] else GRAY
@@ -3664,6 +3699,7 @@ def show_settings_menu():
         write_box_line(f"   [W] Verifica VMAF Master  : {format_on_off(cfg['MasterVerify'])}  (verifica qualita' nella voce [12])")
         write_box_line(f"   [X] Output 10-bit (8->10) : {format_on_off(cfg['Force10Bit'])}  (riduce banding su notturni/8-bit)")
         write_box_line(f"   [Y] Modello VMAF 4K auto  : {format_on_off(cfg['VmafAuto4k'])}  (usa vmaf_4k_v0.6.1 su video >= 4K)")
+        write_box_line(f"   [Z] VMAF rapido a finestre: {format_on_off(cfg['VmafFastSample'])}  (3x10s su clip > 45s)")
 
         write_box_line("  FOTO (JPEG)", color=CYAN)
         write_box_line(f"   [G] Qualita' foto (JPEG)  : {cfg['PhotoQuality']}  (90 archivio; piu' basso = piu' piccolo)")
@@ -3738,6 +3774,8 @@ def show_settings_menu():
             cfg['Force10Bit'] = not bool(cfg.get('Force10Bit', True))
         elif c == 'Y':
             cfg['VmafAuto4k'] = not bool(cfg.get('VmafAuto4k', True))
+        elif c == 'Z':
+            cfg['VmafFastSample'] = not bool(cfg.get('VmafFastSample', True))
         elif c == 'A':
             cfg['Recurse'] = not cfg['Recurse']
         elif c == 'B':

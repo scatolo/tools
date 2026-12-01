@@ -204,6 +204,7 @@ Prima di ogni lotto lo script mostra un riepilogo (numero file, encoder, qualit�
 | `W` | Verifica VMAF Master | SI | SI/NO | Attiva o disattiva la verifica VMAF nella voce `[12]` (modificabile anche al volo con `[v]` prima dell'avvio) |
 | `X` | Output 10-bit (8→10) | SI | SI/NO | Codifica i sorgenti 8-bit (notturni, Sony A6100, GoPro, Pixel SDR) in HEVC 10-bit (`main10`) per ridurre il banding |
 | `Y` | Modello VMAF 4K auto | SI | SI/NO | Sui video ≥ 4K (3840px+) usa automaticamente `vmaf_4k_v0.6.1` (con fallback a `vmaf_v0.6.1` se assente) |
+| `Z` | VMAF rapido a finestre | SI | SI/NO | Sui video `> 45s` misura 3 finestre da 10s (15%, 50%, 85%) invece dell'intero file |
 | `G` | Qualità foto (JPEG) | 90 | 50-98 | Qualità di partenza per `magick -quality` |
 | `H` | Soglia SSIM foto | 0.990 | 0.95-0.9999 | Sotto, la foto viene rifatta a Q più alta |
 | `I` | JPEG progressivo | SI | SI/NO | File un po' più piccoli; compatibile con i browser e i social |
@@ -251,6 +252,7 @@ Viene creato accanto allo script e riscritto a ogni modifica. Puoi editarlo a ma
   "VmafThreshold": 96,
   "VmafSubsample": 5,
   "VmafAuto4k": true,
+  "VmafFastSample": true,
   "AutoRetry": true,
   "MaxRetries": 2,
   "Overwrite": false,
@@ -548,10 +550,10 @@ Un solo file `.ps1` (o `.py` su Linux), organizzato in sezioni:
 2. Scelta della qualità di partenza (NVENC CQ, QSV o CRF).
 3. Se l'output esiste e `Sovrascrivi` è spento: niente ricodifica.
 4. Codifica in `<file>.part`, poi `Move-Item` sul nome finale solo se ffmpeg termina con codice 0.
-5. In modalità verifica: VMAF contro l'originale; se sotto soglia e il retry è attivo, ricodifica con qualità più alta:
-   - **NVENC**: -3 CQ per tentativo, minimo 14.
-   - **QSV**: -3 per tentativo, minimo 15.
-   - **x265**: -2 CRF per tentativo, minimo 12.
+5. In modalità verifica: VMAF contro l'originale; se sotto soglia e il retry è attivo, ricodifica con qualità più alta (**retry adattivo**: se lo scarto `soglia - VMAF >= 3` salta subito di **2 step**, es. `24 → 18` su QSV/NVENC, evitando il passaggio intermedio):
+   - **NVENC**: -3 CQ per step (-6 se salto adattivo), minimo 14.
+   - **QSV**: -3 per step (-6 se salto adattivo), minimo 15.
+   - **x265**: -2 CRF per step (-4 se salto adattivo), minimo 12.
 6. Se l'output pesa quanto o più dell'originale, viene eliminato.
 7. Copia di date file e file affiancati.
 
@@ -622,6 +624,7 @@ ffmpeg -hide_banner -nostats -noautorotate -i COMPRESSO -noautorotate -i ORIGINA
 - Primo input = compresso (*distorted*), secondo = originale (*reference*).
 - `-noautorotate` garantisce che compresso e originale abbiano sempre le stesse dimensioni di frame anche su clip verticali con tag `Rotation`.
 - **Modello 4K automatico (`VmafAuto4k`):** per video ≥ 3840px (4K/5.3K) usa `model='version=vmaf_4k_v0.6.1'` con fallback automatico a `vmaf_v0.6.1` se non supportato.
+- **VMAF rapido a finestre (`VmafFastSample`, attivo di default, disattivabile con `[Z]`):** per video di durata superiore a `45s` misura 3 finestre da `10s` (circa al 15%, 50% e 85% della clip, usando `-ss`/`-t` e `setpts=PTS-STARTPTS`) restituendone la media; sui file `<= 45s` o in `[11] Test qualità` con spezzone manuale analizza l'intera durata selezionata.
 - Decodifica: con NVENC attivo prova prima `-hwaccel cuda`, altrimenti decodifica software su CPU.
 - `n_subsample=5` analizza un frame ogni cinque: molto più veloce e sufficiente per individuare i file problematici.
 - Supporta un parametro opzionale di durata (usato da `[11]` per test rapidi su spezzoni).
