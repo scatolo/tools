@@ -3950,6 +3950,29 @@ function Append-YtUploadLog([string]$TargetDir, $Row) {
     }
 }
 
+function Format-Win32Arg([string]$Arg) {
+    if ($null -eq $Arg -or $Arg.Length -eq 0) { return '""' }
+    if ($Arg -notmatch '[\s"]') { return $Arg }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    $bs = 0
+    for ($i = 0; $i -lt $Arg.Length; $i++) {
+        $ch = $Arg[$i]
+        if ($ch -eq '\') {
+            $bs++
+        } elseif ($ch -eq '"') {
+            if ($bs -gt 0) { [void]$sb.Append('\', $bs * 2); $bs = 0 }
+            [void]$sb.Append('\"')
+        } else {
+            if ($bs -gt 0) { [void]$sb.Append('\', $bs); $bs = 0 }
+            [void]$sb.Append($ch)
+        }
+    }
+    if ($bs -gt 0) { [void]$sb.Append('\', $bs * 2) }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
 function Invoke-YouTubeUpload {
     param(
         [string]$ExePath,
@@ -4002,9 +4025,23 @@ function Invoke-YouTubeUpload {
     $vid = ''
     $url = ''
     $exitCode = 1
+    $proc = $null
     try {
-        & $ExePath @args
-        $exitCode = $LASTEXITCODE
+        # Avvio diretto con System.Diagnostics.Process senza redirect:
+        # evita che PowerShell catturi lo stdout nel valore di ritorno della funzione
+        # e mostra in tempo reale la riga di avanzamento (\r) con Mbit/s, % ed ETA.
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $ExePath
+        $psi.Arguments = (($args | ForEach-Object { Format-Win32Arg "$_" }) -join ' ')
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $false
+        $psi.RedirectStandardError = $false
+        $psi.RedirectStandardInput = $false
+        $proc = New-Object System.Diagnostics.Process
+        $proc.StartInfo = $psi
+        [void]$proc.Start()
+        $proc.WaitForExit()
+        $exitCode = $proc.ExitCode
         if (Test-Path -LiteralPath $metaOut -PathType Leaf) {
             try {
                 $rawJson = Get-Content -LiteralPath $metaOut -Raw -Encoding UTF8
@@ -4017,6 +4054,9 @@ function Invoke-YouTubeUpload {
             } catch { }
         }
     } finally {
+        if ($null -ne $proc) {
+            try { $proc.Dispose() } catch { }
+        }
         if (Test-Path -LiteralPath $metaOut -PathType Leaf) {
             Remove-Item -LiteralPath $metaOut -Force -ErrorAction SilentlyContinue
         }
