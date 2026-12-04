@@ -24,6 +24,7 @@
     Requisiti: Linux (Fedora), python3, ffmpeg e ffprobe nel PATH (build "full" con libvmaf
     e libopus); per le foto ImageMagick 7 (comando "magick"). exiftool e' opzionale (verifica metadati piu' precisa).
 """
+import base64
 import csv
 import json
 import math
@@ -1630,6 +1631,9 @@ def get_audio_info(path):
                     cv = cv.strip()
                     if ck and cv and ck not in tags:
                         tags[ck] = cv
+        if not info['HasEmbeddedCover'] and p.suffix.lower() in ('.flac', '.ogg', '.oga', '.opus'):
+            if get_native_audio_picture(str(path)) is not None:
+                info['HasEmbeddedCover'] = True
     except Exception:
         pass
 
@@ -1758,6 +1762,8 @@ def write_folder_cover(dst_dir, embedded_src, folder_img):
                 return 'estratta'
         except Exception:
             pass
+        if extract_native_audio_cover(str(embedded_src['Path']), dst_dir):
+            return 'estratta'
     if folder_img is not None and os.path.isfile(str(folder_img)):
         ext = Path(folder_img).suffix.lower()
         if ext in ('.jpg', '.jpeg'):
@@ -1776,40 +1782,189 @@ def write_folder_cover(dst_dir, embedded_src, folder_img):
             pass
     return '-'
 
-def get_flac_comments(path):
+def get_image_magic_ext(data):
+    if not data or len(data) < 4:
+        return None
+    if data[:3] == b'\xff\xd8\xff':
+        return '.jpg'
+    if data[:8] == b'\x89PNG\r\n\x1a\n':
+        return '.png'
+    if len(data) >= 12 and data[:4] == b'RIFF' and data[8:12] == b'WEBP':
+        return '.webp'
+    if data[:6] in (b'GIF87a', b'GIF89a'):
+        return '.gif'
+    if data[:2] == b'BM':
+        return '.bmp'
+    return None
+
+def parse_flac_picture_block(block):
+    if not block or len(block) < 32:
+        return None
+    o = 0
+    pic_type, mime_len = struct.unpack('>II', block[o:o+8])
+    o += 8
+    if o + mime_len + 4 > len(block):
+        return None
+    mime = block[o:o+mime_len].decode('ascii', errors='ignore').strip().lower()
+    o += mime_len
+    if mime == '-->':
+        return None
+    desc_len = struct.unpack('>I', block[o:o+4])[0]
+    o += 4
+    if o + desc_len + 20 > len(block):
+        return None
+    o += desc_len + 16
+    data_len = struct.unpack('>I', block[o:o+4])[0]
+    o += 4
+    if data_len <= 0 or o + data_len > len(block):
+        return None
+    img = bytes(block[o:o+data_len])
+    ext = get_image_magic_ext(img)
+    if not ext:
+        ext = {
+            'image/jpeg': '.jpg', 'image/jpg': '.jpg',
+            'image/png': '.png', 'image/webp': '.webp',
+            'image/gif': '.gif', 'image/bmp': '.bmp',
+        }.get(mime)
+    if not ext:
+        return None
+    return {'PicType': pic_type, 'Ext': ext, 'Bytes': img}
+
+def parse_vorbis_comment_list(buf, offset=0):
     comments = []
+    if not buf or offset + 4 > len(buf):
+        return comments
+    o = offset
+    vlen = struct.unpack('<I', buf[o:o+4])[0]
+    o += 4
+    if o + vlen + 4 > len(buf):
+        return comments
+    o += vlen
+    n = struct.unpack('<I', buf[o:o+4])[0]
+    o += 4
+    for _ in range(n):
+        if o + 4 > len(buf):
+            break
+        clen = struct.unpack('<I', buf[o:o+4])[0]
+        o += 4
+        if o + clen > len(buf):
+            break
+        comments.append(bytes(buf[o:o+clen]).decode('utf-8', errors='replace'))
+        o += clen
+    return comments
+
+def _read_exact(f, count):
+    data = f.read(count)
+    return data if len(data) == count else None
+
+def read_flac_metadata(path, include_pictures=False):
+    comments = []
+    pictures = []
     try:
         with open(path, 'rb') as f:
-            b = f.read()
-        if len(b) < 8 or b[:4] != b'fLaC':
-            return []
-        pos = 4
-        last = False
-        while not last and pos + 4 <= len(b):
-            h = b[pos]
-            last = bool(h & 0x80)
-            btype = h & 0x7F
-            length = (b[pos+1] << 16) | (b[pos+2] << 8) | b[pos+3]
-            body_start = pos + 4
-            if btype == 4:
-                o = body_start
-                if o + 4 <= len(b):
-                    vlen = struct.unpack('<I', b[o:o+4])[0]
-                    o += 4 + vlen
-                    if o + 4 <= len(b):
-                        n = struct.unpack('<I', b[o:o+4])[0]
-                        o += 4
-                        for _ in range(n):
-                            if o + 4 > len(b): break
-                            clen = struct.unpack('<I', b[o:o+4])[0]
-                            o += 4
-                            if o + clen > len(b): break
-                            comments.append(b[o:o+clen].decode('utf-8', errors='replace'))
-                            o += clen
-            pos = body_start + length
+            if _read_exact(f, 4) != b'fLaC':
+                return comments, pictures
+            last = False
+            blocks = 0
+            while not last and blocks < 256:
+                blocks += 1
+                hdr = _read_exact(f, 4)
+                if not hdr:
+                    break
+                h = hdr[0]
+                last = bool(h & 0x80)
+                btype = h & 0x7F
+                length = (hdr[1] << 16) | (hdr[2] << 8) | hdr[3]
+                if btype == 4 and length <= 33554432:
+                    body = _read_exact(f, length)
+                    if body is None:
+                        break
+                    comments.extend(parse_vorbis_comment_list(body, 0))
+                elif include_pictures and btype == 6 and length <= 33554432:
+                    body = _read_exact(f, length)
+                    if body is None:
+                        break
+                    pic = parse_flac_picture_block(body)
+                    if pic:
+                        pictures.append(pic)
+                else:
+                    if length > 0:
+                        f.seek(length, 1)
     except Exception:
         pass
+    return comments, pictures
+
+def get_flac_comments(path):
+    comments, _ = read_flac_metadata(path, include_pictures=False)
     return comments
+
+def get_ogg_comments(path):
+    try:
+        with open(path, 'rb') as f:
+            pkt = bytearray()
+            pages = 0
+            while pages < 64 and f.tell() < 8388608:
+                pages += 1
+                hdr = _read_exact(f, 27)
+                if not hdr or hdr[:4] != b'OggS':
+                    break
+                nseg = hdr[26]
+                seg = _read_exact(f, nseg) if nseg > 0 else b''
+                if seg is None:
+                    break
+                body_len = sum(seg)
+                body = _read_exact(f, body_len) if body_len > 0 else b''
+                if body is None:
+                    break
+                bo = 0
+                for sl in seg:
+                    pkt.extend(body[bo:bo+sl])
+                    bo += sl
+                    if sl < 255:
+                        if pkt[:8] == b'OpusTags':
+                            return parse_vorbis_comment_list(pkt, 8)
+                        if pkt[:7] == b'\x03vorbis':
+                            return parse_vorbis_comment_list(pkt, 7)
+                        pkt.clear()
+    except Exception:
+        pass
+    return []
+
+def get_native_audio_picture(path):
+    ext = Path(path).suffix.lower()
+    cands = []
+    comments = []
+    if ext == '.flac':
+        comments, pics = read_flac_metadata(path, include_pictures=True)
+        cands.extend(pics)
+    elif ext in ('.ogg', '.oga', '.opus'):
+        comments = get_ogg_comments(path)
+    for c in comments:
+        if '=' not in c:
+            continue
+        k, v = c.split('=', 1)
+        ku = k.strip().upper()
+        if ku not in ('METADATA_BLOCK_PICTURE', 'COVERART'):
+            continue
+        b64 = re.sub(r'\s+', '', v)
+        if not b64:
+            continue
+        try:
+            raw = base64.b64decode(b64)
+            if ku == 'METADATA_BLOCK_PICTURE':
+                p = parse_flac_picture_block(raw)
+                if p:
+                    cands.append(p)
+            else:
+                iext = get_image_magic_ext(raw)
+                if iext:
+                    cands.append({'PicType': 3, 'Ext': iext, 'Bytes': raw})
+        except Exception:
+            pass
+    for p in cands:
+        if p['PicType'] == 3:
+            return p
+    return cands[0] if cands else None
 
 def get_riff_info_comments(path):
     comments = []
@@ -2042,23 +2197,67 @@ def set_opus_tags(path, comments):
     except Exception:
         return False
 
+def save_extracted_cover_bytes(img_bytes, ext, out_dir):
+    if not img_bytes:
+        return None
+    os.makedirs(out_dir, exist_ok=True)
+    dst = os.path.join(out_dir, 'cover.jpeg')
+    if ext == '.jpg':
+        with open(dst, 'wb') as f:
+            f.write(img_bytes)
+        if os.path.exists(dst) and os.path.getsize(dst) > 0:
+            return dst
+        return None
+    tmp_img = f"{dst}.tmp{ext}"
+    try:
+        with open(tmp_img, 'wb') as f:
+            f.write(img_bytes)
+        res = subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+                              '-i', tmp_img, '-frames:v', '1', '-c:v', 'mjpeg', '-q:v', '2', dst],
+                             capture_output=True, text=True)
+        if res.returncode == 0 and os.path.exists(dst) and os.path.getsize(dst) > 0:
+            return dst
+        dst_copy = os.path.join(out_dir, 'cover' + ext)
+        with open(dst_copy, 'wb') as f:
+            f.write(img_bytes)
+        if os.path.exists(dst_copy) and os.path.getsize(dst_copy) > 0:
+            return dst_copy
+    except Exception:
+        pass
+    finally:
+        if os.path.exists(tmp_img):
+            try: os.remove(tmp_img)
+            except Exception: pass
+    return None
+
+def extract_native_audio_cover(src, out_dir):
+    pic = get_native_audio_picture(src)
+    if pic:
+        return save_extracted_cover_bytes(pic['Bytes'], pic['Ext'], out_dir)
+    return None
+
 def extract_audio_cover(src, out_dir):
     dst = os.path.join(out_dir, 'cover.jpeg')
     cmd = ['ffprobe', '-v', 'error', '-select_streams', 'v', '-show_entries', 'stream=codec_name', '-of', 'json', src]
     try:
         res = subprocess.run(cmd, capture_output=True, text=True)
-        o = json.loads(res.stdout)
-        if not o or 'streams' not in o or len(o['streams']) == 0:
-            return None
-        codec = (o['streams'][0].get('codec_name') or '').lower()
-        stream_args = ['-c:v', 'copy'] if codec in ('mjpeg', 'jpeg') else ['-c:v', 'mjpeg', '-q:v', '2']
-        subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
-                        '-i', src, '-map', '0:v:0', '-frames:v', '1'] + stream_args + [dst])
-        if os.path.exists(dst) and os.path.getsize(dst) > 0:
-            return dst
+        o = json.loads(res.stdout) if res.stdout else {}
+        if o and o.get('streams'):
+            codec = (o['streams'][0].get('codec_name') or '').lower()
+            stream_args = ['-c:v', 'copy'] if codec in ('mjpeg', 'jpeg') else ['-c:v', 'mjpeg', '-q:v', '2']
+            r = subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+                                '-i', src, '-map', '0:v:0', '-frames:v', '1'] + stream_args + [dst],
+                               capture_output=True, text=True)
+            if r.returncode == 0 and os.path.exists(dst) and os.path.getsize(dst) > 0:
+                return dst
+            r2 = subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+                                 '-i', src, '-map', '0:v:0', '-frames:v', '1', '-c:v', 'mjpeg', '-q:v', '2', dst],
+                                capture_output=True, text=True)
+            if r2.returncode == 0 and os.path.exists(dst) and os.path.getsize(dst) > 0:
+                return dst
     except Exception:
         pass
-    return None
+    return extract_native_audio_cover(src, out_dir)
 
 def test_cover_present(dir_path):
     if os.path.exists(os.path.join(dir_path, 'cover.jpeg')) or os.path.exists(os.path.join(dir_path, 'cover.jpg')) or os.path.exists(os.path.join(dir_path, 'cover.png')):
@@ -2081,6 +2280,79 @@ def set_audio_cover(file_path, dst, info=None):
     if extract_audio_cover(str(file_path), out_dir):
         return 'estratta'
     return '-'
+
+def run_ffmpeg_audio_filtered(ff_args):
+    proc = subprocess.Popen(ff_args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    acc = bytearray()
+    skip_next_lf = False
+    wrote_cr = False
+    err_fd = proc.stderr.fileno()
+    out_buf = getattr(sys.stderr, 'buffer', None)
+    try:
+        while True:
+            chunk = os.read(err_fd, 4096)
+            if not chunk:
+                break
+            for b in chunk:
+                if b in (10, 13):
+                    if acc:
+                        line = bytes(acc).decode('utf-8', errors='replace')
+                        acc.clear()
+                        if 'Could not read mimetype from an attached picture.' in line:
+                            skip_next_lf = (b == 13)
+                            wrote_cr = False
+                        else:
+                            payload = (line + chr(b)).encode('utf-8', errors='replace')
+                            if out_buf is not None:
+                                out_buf.write(payload)
+                                out_buf.flush()
+                            else:
+                                sys.stderr.write(line + chr(b))
+                                sys.stderr.flush()
+                            skip_next_lf = False
+                            wrote_cr = (b == 13)
+                    elif b == 10:
+                        if skip_next_lf:
+                            skip_next_lf = False
+                        else:
+                            if out_buf is not None:
+                                out_buf.write(b'\n')
+                                out_buf.flush()
+                            else:
+                                sys.stderr.write('\n')
+                                sys.stderr.flush()
+                            wrote_cr = False
+                    elif not skip_next_lf:
+                        if out_buf is not None:
+                            out_buf.write(b'\r')
+                            out_buf.flush()
+                        else:
+                            sys.stderr.write('\r')
+                            sys.stderr.flush()
+                        wrote_cr = True
+                else:
+                    skip_next_lf = False
+                    acc.append(b)
+        if acc:
+            line = bytes(acc).decode('utf-8', errors='replace')
+            if 'Could not read mimetype from an attached picture.' not in line:
+                payload = (line + '\n').encode('utf-8', errors='replace')
+                if out_buf is not None:
+                    out_buf.write(payload)
+                    out_buf.flush()
+                else:
+                    sys.stderr.write(line + '\n')
+                    sys.stderr.flush()
+        elif wrote_cr:
+            if out_buf is not None:
+                out_buf.write(b'\n')
+                out_buf.flush()
+            else:
+                sys.stderr.write('\n')
+                sys.stderr.flush()
+    finally:
+        proc.stderr.close()
+    return proc.wait()
 
 def invoke_audio_job(file_path, src_root, out_root, dst_path=None, info=None, skip=False, skip_reason=''):
     src_str = str(file_path)
@@ -2128,8 +2400,8 @@ def invoke_audio_job(file_path, src_root, out_root, dst_path=None, info=None, sk
 
     try:
         print_color(f"   encode {spec['Label']} {cfg['OpusBitrate']}k ...", GRAY)
-        res = subprocess.run(ff_args)
-        if res.returncode != 0 or not os.path.exists(part):
+        rc = run_ffmpeg_audio_filtered(ff_args)
+        if rc != 0 or not os.path.exists(part):
             row['Status'] = 'ERRORE ffmpeg'
             return row
         if spec['Key'] == 'opus':

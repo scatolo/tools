@@ -1497,38 +1497,201 @@ function Format-SampleRate($Hz) {
     return ("{0} kHz" -f ([double]$Hz / 1000.0).ToString('0.0', $script:Inv))
 }
 
-function Get-FlacComments([string]$Path) {
-    $b = [IO.File]::ReadAllBytes($Path)
+function Read-UInt32BE([byte[]]$Bytes, [int]$Offset) {
+    return (([int64]$Bytes[$Offset] -shl 24) -bor ([int64]$Bytes[$Offset + 1] -shl 16) -bor ([int64]$Bytes[$Offset + 2] -shl 8) -bor [int64]$Bytes[$Offset + 3])
+}
+
+function Get-ImageMagicExt([byte[]]$Bytes) {
+    if (-not $Bytes -or $Bytes.Length -lt 4) { return $null }
+    if ($Bytes[0] -eq 0xFF -and $Bytes[1] -eq 0xD8 -and $Bytes[2] -eq 0xFF) { return '.jpg' }
+    if ($Bytes.Length -ge 8 -and $Bytes[0] -eq 0x89 -and $Bytes[1] -eq 0x50 -and $Bytes[2] -eq 0x4E -and $Bytes[3] -eq 0x47 -and
+        $Bytes[4] -eq 0x0D -and $Bytes[5] -eq 0x0A -and $Bytes[6] -eq 0x1A -and $Bytes[7] -eq 0x0A) { return '.png' }
+    if ($Bytes.Length -ge 12 -and $Bytes[0] -eq 0x52 -and $Bytes[1] -eq 0x49 -and $Bytes[2] -eq 0x46 -and $Bytes[3] -eq 0x46 -and
+        $Bytes[8] -eq 0x57 -and $Bytes[9] -eq 0x45 -and $Bytes[10] -eq 0x42 -and $Bytes[11] -eq 0x50) { return '.webp' }
+    if ($Bytes.Length -ge 6 -and $Bytes[0] -eq 0x47 -and $Bytes[1] -eq 0x49 -and $Bytes[2] -eq 0x46 -and $Bytes[3] -eq 0x38 -and
+        ($Bytes[4] -eq 0x37 -or $Bytes[4] -eq 0x39) -and $Bytes[5] -eq 0x61) { return '.gif' }
+    if ($Bytes[0] -eq 0x42 -and $Bytes[1] -eq 0x4D) { return '.bmp' }
+    return $null
+}
+
+function ConvertFrom-FlacPictureBlock([byte[]]$Block) {
+    if (-not $Block -or $Block.Length -lt 32) { return $null }
+    $o = 0
+    $picType = Read-UInt32BE $Block $o; $o += 4
+    $mimeLen = Read-UInt32BE $Block $o; $o += 4
+    if ($mimeLen -lt 0 -or $o + $mimeLen + 4 -gt $Block.Length) { return $null }
+    $mime = [Text.Encoding]::ASCII.GetString($Block, $o, [int]$mimeLen).Trim().ToLowerInvariant()
+    $o += [int]$mimeLen
+    if ($mime -eq '-->') { return $null }
+    $descLen = Read-UInt32BE $Block $o; $o += 4
+    if ($descLen -lt 0 -or $o + $descLen + 20 -gt $Block.Length) { return $null }
+    $o += [int]$descLen + 16
+    $dataLen = Read-UInt32BE $Block $o; $o += 4
+    if ($dataLen -le 0 -or $o + $dataLen -gt $Block.Length) { return $null }
+    $img = New-Object 'System.Byte[]' ([int]$dataLen)
+    [Array]::Copy($Block, $o, $img, 0, [int]$dataLen)
+    $ext = Get-ImageMagicExt $img
+    if (-not $ext) {
+        $ext = switch ($mime) {
+            'image/jpeg' { '.jpg' }
+            'image/jpg'  { '.jpg' }
+            'image/png'  { '.png' }
+            'image/webp' { '.webp' }
+            'image/gif'  { '.gif' }
+            'image/bmp'  { '.bmp' }
+            default      { $null }
+        }
+    }
+    if (-not $ext) { return $null }
+    return [pscustomobject]@{ PicType = $picType; Ext = $ext; Bytes = $img }
+}
+
+function Read-VorbisCommentList([byte[]]$Bytes, [int]$Offset) {
     $list = New-Object System.Collections.Generic.List[string]
-    if ($b.Length -lt 8) { return $list.ToArray() }
-    if (-not ($b[0] -eq 0x66 -and $b[1] -eq 0x4C -and $b[2] -eq 0x61 -and $b[3] -eq 0x43)) { return $list.ToArray() }
-    $pos = 4
-    $last = $false
-    while (-not $last -and $pos + 4 -le $b.Length) {
-        $h = $b[$pos]
-        $last = (($h -band 0x80) -ne 0)
-        $btype = $h -band 0x7F
-        $len = ([int]$b[$pos+1] -shl 16) -bor ([int]$b[$pos+2] -shl 8) -bor [int]$b[$pos+3]
-        $bodyStart = $pos + 4
-        if ($btype -eq 4) {
-            $o = $bodyStart
-            if ($o + 4 -le $b.Length) {
-                $vlen = [BitConverter]::ToUInt32($b, $o); $o += 4 + [int]$vlen
-                if ($o + 4 -le $b.Length) {
-                    $n = [BitConverter]::ToUInt32($b, $o); $o += 4
-                    for ($i = 0; $i -lt $n; $i++) {
-                        if ($o + 4 -gt $b.Length) { break }
-                        $clen = [BitConverter]::ToUInt32($b, $o); $o += 4
-                        if ($o + [int]$clen -gt $b.Length) { break }
-                        [void]$list.Add([Text.Encoding]::UTF8.GetString($b, $o, [int]$clen))
-                        $o += [int]$clen
+    if (-not $Bytes -or $Offset + 4 -gt $Bytes.Length) { return $list.ToArray() }
+    $o = $Offset
+    $vlen = [int64][BitConverter]::ToUInt32($Bytes, $o); $o += 4
+    if ($vlen -lt 0 -or $o + $vlen + 4 -gt $Bytes.Length) { return $list.ToArray() }
+    $o += [int]$vlen
+    $n = [int64][BitConverter]::ToUInt32($Bytes, $o); $o += 4
+    for ($i = 0; $i -lt $n; $i++) {
+        if ($o + 4 -gt $Bytes.Length) { break }
+        $clen = [int64][BitConverter]::ToUInt32($Bytes, $o); $o += 4
+        if ($clen -lt 0 -or $o + $clen -gt $Bytes.Length) { break }
+        [void]$list.Add([Text.Encoding]::UTF8.GetString($Bytes, $o, [int]$clen))
+        $o += [int]$clen
+    }
+    return $list.ToArray()
+}
+
+function Read-StreamExact([IO.Stream]$Stream, [int]$Count) {
+    $buf = New-Object 'System.Byte[]' $Count
+    $read = 0
+    while ($read -lt $Count) {
+        $n = $Stream.Read($buf, $read, $Count - $read)
+        if ($n -le 0) { return $null }
+        $read += $n
+    }
+    return $buf
+}
+
+function Read-FlacMetadata([string]$Path, [bool]$IncludePictures = $false) {
+    $comments = New-Object System.Collections.Generic.List[string]
+    $pictures = New-Object System.Collections.Generic.List[object]
+    try {
+        $fs = [IO.File]::OpenRead($Path)
+        try {
+            $sig = Read-StreamExact $fs 4
+            if (-not $sig -or -not ($sig[0] -eq 0x66 -and $sig[1] -eq 0x4C -and $sig[2] -eq 0x61 -and $sig[3] -eq 0x43)) {
+                return [pscustomobject]@{ Comments = $comments.ToArray(); Pictures = $pictures.ToArray() }
+            }
+            $last = $false
+            $blocks = 0
+            while (-not $last -and $blocks -lt 256) {
+                $blocks++
+                $hdr = Read-StreamExact $fs 4
+                if (-not $hdr) { break }
+                $h = $hdr[0]
+                $last = (($h -band 0x80) -ne 0)
+                $btype = $h -band 0x7F
+                $len = ([int]$hdr[1] -shl 16) -bor ([int]$hdr[2] -shl 8) -bor [int]$hdr[3]
+                if ($btype -eq 4 -and $len -le 33554432) {
+                    $body = Read-StreamExact $fs $len
+                    if (-not $body) { break }
+                    foreach ($c in @(Read-VorbisCommentList $body 0)) { [void]$comments.Add($c) }
+                } elseif ($IncludePictures -and $btype -eq 6 -and $len -le 33554432) {
+                    $body = Read-StreamExact $fs $len
+                    if (-not $body) { break }
+                    $pic = ConvertFrom-FlacPictureBlock $body
+                    if ($pic) { [void]$pictures.Add($pic) }
+                } else {
+                    if ($len -gt 0) { [void]$fs.Seek($len, [IO.SeekOrigin]::Current) }
+                }
+            }
+        } finally { $fs.Dispose() }
+    } catch { }
+    return [pscustomobject]@{ Comments = $comments.ToArray(); Pictures = $pictures.ToArray() }
+}
+
+function Get-FlacComments([string]$Path) {
+    return (Read-FlacMetadata -Path $Path -IncludePictures $false).Comments
+}
+
+function Get-OggComments([string]$Path) {
+    $comments = New-Object System.Collections.Generic.List[string]
+    try {
+        $fs = [IO.File]::OpenRead($Path)
+        try {
+            $pkt = New-Object System.Collections.Generic.List[byte]
+            $pages = 0
+            while ($pages -lt 64 -and $fs.Position -lt 8388608) {
+                $pages++
+                $hdr = Read-StreamExact $fs 27
+                if (-not $hdr) { break }
+                if (-not ($hdr[0] -eq 0x4F -and $hdr[1] -eq 0x67 -and $hdr[2] -eq 0x67 -and $hdr[3] -eq 0x53)) { break }
+                $nseg = [int]$hdr[26]
+                $seg = if ($nseg -gt 0) { Read-StreamExact $fs $nseg } else { [byte[]]@() }
+                if ($null -eq $seg) { break }
+                $bodyLen = 0
+                foreach ($s in $seg) { $bodyLen += [int]$s }
+                $body = if ($bodyLen -gt 0) { Read-StreamExact $fs $bodyLen } else { [byte[]]@() }
+                if ($null -eq $body) { break }
+                $bo = 0
+                foreach ($sv in $seg) {
+                    $sl = [int]$sv
+                    for ($k = 0; $k -lt $sl; $k++) { [void]$pkt.Add($body[$bo + $k]) }
+                    $bo += $sl
+                    if ($sl -lt 255) {
+                        $arr = $pkt.ToArray()
+                        $pkt.Clear()
+                        if ($arr.Length -ge 8 -and [Text.Encoding]::ASCII.GetString($arr, 0, 8) -eq 'OpusTags') {
+                            foreach ($c in @(Read-VorbisCommentList $arr 8)) { [void]$comments.Add($c) }
+                            return $comments.ToArray()
+                        }
+                        if ($arr.Length -ge 7 -and $arr[0] -eq 3 -and [Text.Encoding]::ASCII.GetString($arr, 1, 6) -eq 'vorbis') {
+                            foreach ($c in @(Read-VorbisCommentList $arr 7)) { [void]$comments.Add($c) }
+                            return $comments.ToArray()
+                        }
                     }
                 }
             }
-        }
-        $pos = $bodyStart + $len
+        } finally { $fs.Dispose() }
+    } catch { }
+    return $comments.ToArray()
+}
+
+function Get-NativeAudioPicture([string]$Path) {
+    $ext = [IO.Path]::GetExtension($Path).ToLowerInvariant()
+    $cands = New-Object System.Collections.Generic.List[object]
+    $comments = @()
+    if ($ext -eq '.flac') {
+        $meta = Read-FlacMetadata -Path $Path -IncludePictures $true
+        foreach ($p in $meta.Pictures) { [void]$cands.Add($p) }
+        $comments = $meta.Comments
+    } elseif ($ext -in @('.ogg', '.oga', '.opus')) {
+        $comments = Get-OggComments $Path
     }
-    return $list.ToArray()
+    foreach ($c in $comments) {
+        $ix = $c.IndexOf('=')
+        if ($ix -le 0) { continue }
+        $k = $c.Substring(0, $ix).Trim().ToUpperInvariant()
+        if ($k -ne 'METADATA_BLOCK_PICTURE' -and $k -ne 'COVERART') { continue }
+        $v = ($c.Substring($ix + 1) -replace '\s+', '')
+        if (-not $v) { continue }
+        try {
+            $raw = [Convert]::FromBase64String($v)
+            if ($k -eq 'METADATA_BLOCK_PICTURE') {
+                $p = ConvertFrom-FlacPictureBlock $raw
+                if ($p) { [void]$cands.Add($p) }
+            } else {
+                $iext = Get-ImageMagicExt $raw
+                if ($iext) { [void]$cands.Add([pscustomobject]@{ PicType = 3; Ext = $iext; Bytes = $raw }) }
+            }
+        } catch { }
+    }
+    foreach ($p in $cands) { if ($p.PicType -eq 3) { return $p } }
+    if ($cands.Count -gt 0) { return $cands[0] }
+    return $null
 }
 
 function Get-RiffInfoComments([string]$Path) {
@@ -1670,6 +1833,9 @@ function Get-AudioInfo([string]$Path) {
                     if ($ck -and $cv -and -not $tags.Contains($ck)) { $tags[$ck] = $cv }
                 }
             }
+        }
+        if (-not $info.HasEmbeddedCover -and $fi -and $fi.Extension.ToLower() -in @('.flac', '.ogg', '.oga', '.opus')) {
+            if (Get-NativeAudioPicture $Path) { $info.HasEmbeddedCover = $true }
         }
     } catch { }
 
@@ -1974,18 +2140,51 @@ function Find-FolderCover([string]$Dir) {
     return $null
 }
 
+function Save-ExtractedCoverBytes([byte[]]$Bytes, [string]$Ext, [string]$OutDir) {
+    if (-not $Bytes -or $Bytes.Length -eq 0) { return $null }
+    New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+    $dstJpeg = Join-Path $OutDir 'cover.jpeg'
+    if ($Ext -eq '.jpg') {
+        [IO.File]::WriteAllBytes($dstJpeg, $Bytes)
+        if ((Test-Path -LiteralPath $dstJpeg) -and (Get-Item -LiteralPath $dstJpeg).Length -gt 0) { return $dstJpeg }
+        return $null
+    }
+    $tmpImg = "$dstJpeg.tmp$Ext"
+    try {
+        [IO.File]::WriteAllBytes($tmpImg, $Bytes)
+        & ffmpeg -hide_banner -loglevel error -nostdin -y -i $tmpImg -frames:v 1 -c:v mjpeg -q:v 2 $dstJpeg 2>$null
+        if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $dstJpeg) -and (Get-Item -LiteralPath $dstJpeg).Length -gt 0) {
+            return $dstJpeg
+        }
+        $dstCopy = Join-Path $OutDir ('cover' + $Ext)
+        [IO.File]::WriteAllBytes($dstCopy, $Bytes)
+        if ((Test-Path -LiteralPath $dstCopy) -and (Get-Item -LiteralPath $dstCopy).Length -gt 0) { return $dstCopy }
+    } finally {
+        if (Test-Path -LiteralPath $tmpImg) { Remove-Item -LiteralPath $tmpImg -Force -ErrorAction SilentlyContinue }
+    }
+    return $null
+}
+
 function Extract-AudioCover([string]$Src, [string]$OutDir) {
     $json = & ffprobe -v error -select_streams v -show_entries 'stream=codec_name' -of json $Src 2>$null
-    try { $o = ($json -join "`n") | ConvertFrom-Json } catch { return $null }
-    if (-not $o -or -not $o.streams -or @($o.streams).Count -eq 0) { return $null }
-    $dstJpeg = Join-Path $OutDir 'cover.jpeg'
-    & ffmpeg -hide_banner -loglevel error -nostdin -y -i $Src -map 0:v:0 -frames:v 1 -c:v mjpeg -q:v 2 $dstJpeg 2>$null
-    if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $dstJpeg)) { return $dstJpeg }
-    $codec = "$(@($o.streams)[0].codec_name)"
-    $ext = switch ($codec) { 'mjpeg' { '.jpg' } 'jpeg' { '.jpg' } 'png' { '.png' } 'webp' { '.webp' } default { '.jpg' } }
-    $dstCopy = Join-Path $OutDir ('cover' + $ext)
-    & ffmpeg -hide_banner -loglevel error -nostdin -y -i $Src -map 0:v:0 -c copy $dstCopy 2>$null
-    if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $dstCopy)) { return $dstCopy }
+    $o = $null
+    try { $o = ($json -join "`n") | ConvertFrom-Json } catch { $o = $null }
+    if ($o -and $o.streams -and @($o.streams).Count -gt 0) {
+        $dstJpeg = Join-Path $OutDir 'cover.jpeg'
+        $codec = "$(@($o.streams)[0].codec_name)".ToLowerInvariant()
+        if ($codec -in @('mjpeg', 'jpeg')) {
+            & ffmpeg -hide_banner -loglevel error -nostdin -y -i $Src -map 0:v:0 -frames:v 1 -c:v copy $dstJpeg 2>$null
+            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $dstJpeg) -and (Get-Item -LiteralPath $dstJpeg).Length -gt 0) { return $dstJpeg }
+        }
+        & ffmpeg -hide_banner -loglevel error -nostdin -y -i $Src -map 0:v:0 -frames:v 1 -c:v mjpeg -q:v 2 $dstJpeg 2>$null
+        if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $dstJpeg) -and (Get-Item -LiteralPath $dstJpeg).Length -gt 0) { return $dstJpeg }
+        $ext = switch ($codec) { 'mjpeg' { '.jpg' } 'jpeg' { '.jpg' } 'png' { '.png' } 'webp' { '.webp' } default { '.jpg' } }
+        $dstCopy = Join-Path $OutDir ('cover' + $ext)
+        & ffmpeg -hide_banner -loglevel error -nostdin -y -i $Src -map 0:v:0 -c copy $dstCopy 2>$null
+        if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $dstCopy) -and (Get-Item -LiteralPath $dstCopy).Length -gt 0) { return $dstCopy }
+    }
+    $pic = Get-NativeAudioPicture $Src
+    if ($pic) { return (Save-ExtractedCoverBytes -Bytes $pic.Bytes -Ext $pic.Ext -OutDir $OutDir) }
     return $null
 }
 
@@ -2028,6 +2227,72 @@ function Set-AudioCover([IO.FileInfo]$File, [string]$Dst, $Info = $null) {
         return 'estratta'
     }
     return '-'
+}
+
+function Invoke-FfmpegAudioFiltered([string[]]$FfArgs) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = 'ffmpeg'
+    $psi.Arguments = (($FfArgs | ForEach-Object { Format-Win32Arg "$_" }) -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $false
+    $psi.RedirectStandardError = $true
+    $psi.RedirectStandardInput = $false
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    [void]$proc.Start()
+    try {
+        $buf = New-Object 'System.Byte[]' 4096
+        $acc = New-Object System.Collections.Generic.List[byte]
+        $es = $proc.StandardError.BaseStream
+        $skipNextLf = $false
+        $wroteCr = $false
+        while ($true) {
+            $n = $es.Read($buf, 0, $buf.Length)
+            if ($n -le 0) { break }
+            for ($i = 0; $i -lt $n; $i++) {
+                $b = $buf[$i]
+                if ($b -eq 13 -or $b -eq 10) {
+                    if ($acc.Count -gt 0) {
+                        $line = [Text.Encoding]::UTF8.GetString($acc.ToArray())
+                        $acc.Clear()
+                        if ($line -match 'Could not read mimetype from an attached picture\.') {
+                            $skipNextLf = ($b -eq 13)
+                            $wroteCr = $false
+                        } else {
+                            [Console]::Error.Write($line + [char]$b)
+                            $skipNextLf = $false
+                            $wroteCr = ($b -eq 13)
+                        }
+                    } elseif ($b -eq 10) {
+                        if ($skipNextLf) {
+                            $skipNextLf = $false
+                        } else {
+                            [Console]::Error.Write("`n")
+                            $wroteCr = $false
+                        }
+                    } elseif (-not $skipNextLf) {
+                        [Console]::Error.Write("`r")
+                        $wroteCr = $true
+                    }
+                } else {
+                    $skipNextLf = $false
+                    [void]$acc.Add($b)
+                }
+            }
+        }
+        if ($acc.Count -gt 0) {
+            $line = [Text.Encoding]::UTF8.GetString($acc.ToArray())
+            if ($line -notmatch 'Could not read mimetype from an attached picture\.') {
+                [Console]::Error.Write($line + "`n")
+            }
+        } elseif ($wroteCr) {
+            [Console]::Error.Write("`n")
+        }
+        $proc.WaitForExit()
+        return $proc.ExitCode
+    } finally {
+        $proc.Dispose()
+    }
 }
 
 function Invoke-AudioJob {
@@ -2087,8 +2352,8 @@ function Invoke-AudioJob {
 
     try {
         Write-Host ("   encode {0} {1}k ..." -f $spec.Label, $script:Cfg.OpusBitrate) -ForegroundColor DarkGray
-        & ffmpeg @ffArgs
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $part)) {
+        $ffExit = Invoke-FfmpegAudioFiltered $ffArgs
+        if ($ffExit -ne 0 -or -not (Test-Path -LiteralPath $part)) {
             $row.Status = 'ERRORE ffmpeg'
             return [pscustomobject]$row
         }
